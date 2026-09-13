@@ -1,0 +1,197 @@
+package com.arfind.lab;
+
+import android.Manifest;
+import android.app.*;
+import android.content.*;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.Insets;
+import android.net.Uri;
+import android.opengl.GLSurfaceView;
+import android.os.Bundle;
+import android.view.*;
+import android.widget.*;
+import com.arfind.lab.ar.*;
+import com.google.ar.core.*;
+import org.json.*;
+import java.io.*;
+import java.util.Locale;
+
+public final class MainActivity extends Activity implements ExperimentController.Ui {
+    private static final int CAMERA_REQUEST=10,EXPORT_REQUEST=11;
+    private static final int BACKGROUND=0xff151719,SURFACE=0xff222629,TEXT=0xfff3f5f6,MUTED=0xffb4bfc5,ACCENT=0xff58dec0;
+    private GLSurfaceView cameraView;
+    private ExperimentController controller;
+    private LinearLayout root,controls,recordRows;
+    private FrameLayout body;
+    private ScrollView records;
+    private TextView status,tracking,mapSummary,result,recordStatus;
+    private ProgressBar progress;
+    private Button mapButton,referenceButton,recallButton,experimentTab,recordTab;
+    private ImageButton stopButton,menuButton;
+    private RadioButton localMode,cloudMode;
+    private boolean resumed,installRequested,recordsVisible,selectedCloudMode;
+    private volatile int displayRotation;
+    private ExperimentController.Snapshot latest;
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state); getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().setDecorFitsSystemWindows(false);
+        controller=new ExperimentController(this,this);
+        cameraView=new GLSurfaceView(this); cameraView.setEGLContextClientVersion(3); cameraView.setPreserveEGLContextOnPause(true);
+        cameraView.setRenderer(new CameraRenderer(controller)); cameraView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+        buildLayout();
+    }
+    private void buildLayout() {
+        if(cameraView.getParent()!=null) ((android.view.ViewGroup)cameraView.getParent()).removeView(cameraView);
+        root=new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(BACKGROUND);
+        root.setOnApplyWindowInsetsListener((view,insets)->{
+            Insets safe=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+            view.setPadding(safe.left,safe.top,safe.right,safe.bottom); return insets;
+        });
+        LinearLayout header=row(); header.setPadding(dp(16),dp(3),dp(8),dp(3));
+        TextView title=text("ARfind",22,TEXT); title.setTypeface(null,Typeface.BOLD); header.addView(title,new LinearLayout.LayoutParams(0,dp(52),1)); title.setGravity(Gravity.CENTER_VERTICAL);
+        experimentTab=tab("实验",()->showRecords(false)); recordTab=tab("记录",()->showRecords(true));
+        header.addView(experimentTab); header.addView(recordTab);
+        menuButton=icon(android.R.drawable.ic_menu_more,"更多操作",this::openMenu); header.addView(menuButton,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        root.addView(header);
+        body=new FrameLayout(this); root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
+        boolean landscape=getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        LinearLayout experiment=new LinearLayout(this); experiment.setOrientation(landscape?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL); body.addView(experiment,new FrameLayout.LayoutParams(-1,-1));
+        FrameLayout preview=new FrameLayout(this); preview.setBackgroundColor(Color.BLACK); preview.addView(cameraView,new FrameLayout.LayoutParams(-1,-1));
+        experiment.addView(preview,landscape?new LinearLayout.LayoutParams(0,-1,1):new LinearLayout.LayoutParams(-1,0,1));
+        tracking=text("等待相机",12,TEXT); tracking.setPadding(dp(12),dp(8),dp(12),dp(8)); tracking.setBackgroundColor(0xcc151719);
+        FrameLayout.LayoutParams trackingParams=new FrameLayout.LayoutParams(-1,-2,Gravity.TOP); preview.addView(tracking,trackingParams);
+        TextView cameraLabel=text("CAMERA  /  ARCORE",11,Color.WHITE); cameraLabel.setPadding(dp(12),dp(6),dp(12),dp(6)); cameraLabel.setBackgroundColor(0x99151719);
+        preview.addView(cameraLabel,new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.START));
+        ScrollView controlScroll=new ScrollView(this); controlScroll.setFillViewport(false); controlScroll.setBackgroundColor(BACKGROUND);
+        int screenHeight=(int)(getResources().getDisplayMetrics().heightPixels/getResources().getDisplayMetrics().density);
+        experiment.addView(controlScroll,landscape?new LinearLayout.LayoutParams(dp(320),-1):new LinearLayout.LayoutParams(-1,dp(Math.min(310,Math.max(245,screenHeight*2/5)))));
+        controls=new LinearLayout(this); controls.setOrientation(LinearLayout.VERTICAL); controls.setPadding(dp(16),dp(10),dp(16),dp(12)); controlScroll.addView(controls);
+        RadioGroup modes=new RadioGroup(this); modes.setOrientation(RadioGroup.HORIZONTAL);
+        localMode=new RadioButton(this); localMode.setId(View.generateViewId()); localMode.setText("LightGlue"); localMode.setTextSize(14); localMode.setTextColor(TEXT);
+        cloudMode=new RadioButton(this); cloudMode.setId(View.generateViewId()); cloudMode.setText("Cloud Anchors"); cloudMode.setTextSize(14); cloudMode.setTextColor(TEXT);
+        modes.addView(localMode,new RadioGroup.LayoutParams(0,dp(44),1)); modes.addView(cloudMode,new RadioGroup.LayoutParams(0,dp(44),1));
+        if(selectedCloudMode) cloudMode.setChecked(true); else localMode.setChecked(true);
+        modes.setOnCheckedChangeListener((group,id)->{ selectedCloudMode=id==cloudMode.getId(); boolean selected=selectedCloudMode; cameraView.queueEvent(()->controller.setCloudMode(selected)); }); controls.addView(modes);
+        mapSummary=text("地图尚未建立",12,MUTED); controls.addView(mapSummary);
+        status=text("正在加载模型与地图",14,TEXT); status.setPadding(0,dp(7),0,dp(4)); controls.addView(status);
+        progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal); progress.setMax(1000); controls.addView(progress,new LinearLayout.LayoutParams(-1,dp(5)));
+        LinearLayout mapping=row(); mapButton=command("开始建图",()->{
+            if(latest!=null&&latest.keyframes()>0) new AlertDialog.Builder(this).setTitle("建立新地图").setMessage("当前地图与参考将切换到新实验，已保存记录保留。").setNegativeButton("取消",null).setPositiveButton("开始",(d,w)->cameraView.queueEvent(controller::startMap)).show();
+            else cameraView.queueEvent(controller::startMap);
+        });
+        mapping.addView(mapButton,new LinearLayout.LayoutParams(0,dp(50),1)); stopButton=icon(android.R.drawable.ic_menu_close_clear_cancel,"停止当前操作",()->cameraView.queueEvent(()->controller.abort("cancelled_by_user")));
+        mapping.addView(stopButton,new LinearLayout.LayoutParams(dp(50),dp(50))); controls.addView(mapping);
+        LinearLayout measurements=row(); referenceButton=command("参考 · 3 秒",()->cameraView.queueEvent(controller::startReference)); recallButton=command("召回 · 3 秒",()->cameraView.queueEvent(controller::startRecall));
+        measurements.addView(referenceButton,new LinearLayout.LayoutParams(0,dp(50),1)); measurements.addView(recallButton,new LinearLayout.LayoutParams(0,dp(50),1)); controls.addView(measurements);
+        result=text("",13,ACCENT); result.setPadding(0,dp(6),0,0); controls.addView(result);
+        records=new ScrollView(this); records.setBackgroundColor(BACKGROUND); records.setFillViewport(true);
+        recordRows=new LinearLayout(this); recordRows.setOrientation(LinearLayout.VERTICAL); recordRows.setPadding(dp(16),dp(12),dp(16),dp(20)); records.addView(recordRows); body.addView(records,new FrameLayout.LayoutParams(-1,-1));
+        setContentView(root); root.requestApplyInsets(); showRecords(recordsVisible); updateRotation(); if(latest!=null) update(latest);
+    }
+    private void showRecords(boolean value) {
+        recordsVisible=value; records.setVisibility(value?View.VISIBLE:View.GONE);
+        experimentTab.setTextColor(value?MUTED:ACCENT); recordTab.setTextColor(value?ACCENT:MUTED);
+        if(value) { recordRows.removeAllViews(); recordStatus=text("正在读取实验记录",15,TEXT); recordRows.addView(recordStatus); cameraView.queueEvent(()->controller.history(this::renderHistory)); }
+    }
+    private void renderHistory(JSONArray values) {
+        runOnUiThread(()->{
+            if(isFinishing()||!recordsVisible) return;
+            recordRows.removeAllViews(); recordStatus=text("实验记录 · "+values.length(),18,TEXT); recordRows.addView(recordStatus);
+            if(latest!=null&&!latest.metrics().isEmpty()) { TextView summary=text(latest.metrics(),15,ACCENT); summary.setPadding(0,dp(16),0,dp(16)); recordRows.addView(summary); }
+            if(values.length()==0) { TextView empty=text("暂无已保存试次",14,MUTED); empty.setPadding(0,dp(20),0,0); recordRows.addView(empty); }
+            for(int i=0;i<values.length();i++) {
+                JSONObject item=values.optJSONObject(i); if(item==null) continue;
+                TextView row=text(item.optString("label"),14,TEXT); row.setPadding(0,dp(16),0,dp(16)); row.setBackgroundResource(android.R.drawable.list_selector_background);
+                row.setOnClickListener(v->showRecord(item)); recordRows.addView(row,new LinearLayout.LayoutParams(-1,-2));
+                View divider=new View(this); divider.setBackgroundColor(SURFACE); recordRows.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
+            }
+        });
+    }
+    private void showRecord(JSONObject item) {
+        ScrollView scroll=new ScrollView(this); TextView content=text(item.optString("detail"),13,TEXT); content.setTextIsSelectable(true); content.setPadding(dp(18),dp(12),dp(18),dp(12)); scroll.addView(content);
+        new AlertDialog.Builder(this).setTitle(item.optString("id")).setView(scroll).setPositiveButton("关闭",null).show();
+    }
+    private void openMenu() {
+        PopupMenu menu=new PopupMenu(this,menuButton);
+        menu.getMenu().add(0,1,0,"重启 AR 会话").setEnabled(latest!=null&&latest.idle());
+        menu.getMenu().add(0,2,1,"托管 Cloud Anchor").setEnabled(latest!=null&&latest.idle()&&latest.canHost());
+        menu.getMenu().add(0,3,2,"导出实验 ZIP").setEnabled(latest!=null&&latest.idle());
+        menu.getMenu().add(0,4,3,"设备与模型");
+        menu.setOnMenuItemClickListener(item->{
+            if(item.getItemId()==1) cameraView.queueEvent(()->{
+                if(!controller.idle()) return; controller.resetSession();
+                try { Session session=createSession(); controller.attachSession(session); session.resume(); }
+                catch(Exception e) { message("会话启动失败："+e.getMessage()); }
+            });
+            else if(item.getItemId()==2) new AlertDialog.Builder(this).setTitle("托管 Cloud Anchor").setMessage("将本次场景特征提交至 Google ARCore 服务，有效期 1 天。").setNegativeButton("取消",null).setPositiveButton("托管",(d,w)->cameraView.queueEvent(controller::hostCloud)).show();
+            else if(item.getItemId()==3) {
+                Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ARfind-"+System.currentTimeMillis()+".zip"); startActivityForResult(intent,EXPORT_REQUEST);
+            } else showDevice(); return true;
+        }); menu.show();
+    }
+    private void showDevice() {
+        String text=android.os.Build.MANUFACTURER+" "+android.os.Build.MODEL+"\nAndroid "+android.os.Build.VERSION.RELEASE+" / API "+android.os.Build.VERSION.SDK_INT+"\n\nARCore 1.56.0\nONNX Runtime 1.23.2 · CPU 3 线程\nOpenCV 4.12.0\nSuperPoint 512 + LightGlue\n\nCloud API Key："+(BuildConfig.CLOUD_CONFIGURED?"已配置":"待配置")+"\n版本 "+BuildConfig.VERSION_NAME;
+        new AlertDialog.Builder(this).setTitle("设备与模型").setMessage(text).setPositiveButton("关闭",null).show();
+    }
+    @Override protected void onResume() {
+        super.onResume(); resumed=true; updateRotation();
+        if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED) { requestPermissions(new String[]{Manifest.permission.CAMERA},CAMERA_REQUEST); return; }
+        startCamera();
+    }
+    private void startCamera() {
+        try {
+            if(ArCoreApk.getInstance().requestInstall(this,!installRequested)==ArCoreApk.InstallStatus.INSTALL_REQUESTED) { installRequested=true; return; }
+            if(controller.session()==null) controller.attachSession(createSession());
+            controller.resume(); cameraView.onResume();
+        } catch(Exception e) { cameraView.onResume(); message("ARCore 启动失败："+e.getClass().getSimpleName()+" "+e.getMessage()); }
+    }
+    private Session createSession() throws Exception {
+        Session session=new Session(this);
+        try {
+            Config config=new Config(session); config.setFocusMode(Config.FocusMode.AUTO); config.setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE);
+            config.setPlaneFindingMode(Config.PlaneFindingMode.DISABLED); config.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
+            config.setCloudAnchorMode(BuildConfig.CLOUD_CONFIGURED?Config.CloudAnchorMode.ENABLED:Config.CloudAnchorMode.DISABLED);
+            session.configure(config); return session;
+        } catch(Exception e) { session.close(); throw e; }
+    }
+    @Override protected void onPause() { resumed=false; cameraView.onPause(); controller.pause(); super.onPause(); }
+    @Override protected void onDestroy() { controller.close(); super.onDestroy(); }
+    @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] results) {
+        super.onRequestPermissionsResult(requestCode,permissions,results);
+        if(requestCode==CAMERA_REQUEST&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED) { if(resumed) startCamera(); }
+        else if(requestCode==CAMERA_REQUEST) { cameraView.onResume(); new AlertDialog.Builder(this).setTitle("需要相机权限").setMessage("在系统设置中允许 ARfind 使用相机。").setPositiveButton("打开设置",(d,w)->startActivity(new Intent(SettingsAction(),Uri.parse("package:"+getPackageName())))).setNegativeButton("关闭",null).show(); }
+    }
+    private String SettingsAction() { return android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS; }
+    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
+        super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode==EXPORT_REQUEST&&resultCode==RESULT_OK&&data!=null&&data.getData()!=null) {
+            try { OutputStream stream=getContentResolver().openOutputStream(data.getData()); if(stream!=null) cameraView.queueEvent(()->controller.export(stream)); }
+            catch(IOException e) { message("导出文件创建失败："+e.getMessage()); }
+        }
+    }
+    @Override public void onConfigurationChanged(android.content.res.Configuration configuration) { super.onConfigurationChanged(configuration); buildLayout(); }
+    private void updateRotation() { displayRotation=getDisplay()==null?0:getDisplay().getRotation(); }
+    public int rotation() { return displayRotation; }
+    @Override public void update(ExperimentController.Snapshot snapshot) {
+        runOnUiThread(()->{
+            if(isFinishing()) return; latest=snapshot;
+            status.setText(snapshot.detail()); tracking.setText(snapshot.tracking()); mapSummary.setText("关键帧 "+snapshot.keyframes()+"   三维点 "+snapshot.points());
+            progress.setProgress((int)(snapshot.progress()*1000));
+            mapButton.setEnabled(snapshot.idle()&&snapshot.ready()); referenceButton.setEnabled(snapshot.idle()&&snapshot.ready()&&snapshot.canReference());
+            recallButton.setEnabled(snapshot.idle()&&snapshot.ready()&&snapshot.referenceAvailable()&&snapshot.remainingGapMs()==0);
+            recallButton.setText(snapshot.referenceAvailable()&&snapshot.remainingGapMs()>0?"等待 "+((snapshot.remainingGapMs()+999)/1000)+" 秒":"召回 · 3 秒");
+            stopButton.setEnabled(!snapshot.idle()&&!snapshot.state().equals("LOADING")&&!snapshot.state().equals("EXPORTING"));
+            localMode.setEnabled(snapshot.idle()); cloudMode.setEnabled(snapshot.idle()&&snapshot.cloudConfigured());
+            String firstLine=snapshot.metrics().split("\n",2)[0]; result.setText(firstLine);
+        });
+    }
+    public void message(String text) { runOnUiThread(()->{ if(!isFinishing()) Toast.makeText(this,text,Toast.LENGTH_LONG).show(); }); }
+    private TextView text(String value,int sp,int color) { TextView view=new TextView(this); view.setText(value); view.setTextSize(sp); view.setTextColor(color); view.setFontFeatureSettings("tnum"); view.setIncludeFontPadding(true); return view; }
+    private LinearLayout row() { LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); row.setGravity(Gravity.CENTER_VERTICAL); return row; }
+    private Button command(String title,Runnable action) { Button button=new Button(this); button.setText(title); button.setTextSize(14); button.setAllCaps(false); button.setTextColor(TEXT); button.setMinWidth(0); button.setMinimumWidth(0); button.setPadding(dp(6),0,dp(6),0); button.setOnClickListener(v->action.run()); return button; }
+    private Button tab(String title,Runnable action) { Button button=command(title,action); button.setBackgroundColor(Color.TRANSPARENT); button.setLayoutParams(new LinearLayout.LayoutParams(dp(56),dp(48))); return button; }
+    private ImageButton icon(int resource,String description,Runnable action) { ImageButton button=new ImageButton(this); button.setImageResource(resource); button.setColorFilter(TEXT); button.setBackgroundColor(Color.TRANSPARENT); button.setContentDescription(description); button.setTooltipText(description); button.setOnClickListener(v->action.run()); return button; }
+    private int dp(int value) { return Math.round(value*getResources().getDisplayMetrics().density); }
+}

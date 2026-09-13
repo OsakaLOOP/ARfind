@@ -1,0 +1,46 @@
+{
+  "onnxruntime": "1.27.0",
+  "platform": "Windows CPU",
+  "extractor_inputs": [
+    "image"
+  ],
+  "extractor_outputs": [
+    {
+      "name": "keypoints",
+      "type": "tensor(int64)",
+      "shape": [
+        1,
+        "num_keypoints",
+        2
+      ]
+    },
+    {
+      "name": "scores",
+      "type": "tensor(float)",
+      "shape": [
+        1,
+        "num_keypoints"
+      ]
+    },
+    {
+      "name": "descriptors",
+      "type": "tensor(float)",
+      "shape": [
+        "num_keypoints",
+        "num_keypoints",
+        "Transposedescriptors_dim_2"
+      ]
+    }
+  ],
+  "matcher_inputs": [
+    "kpts0",
+    "kpts1",
+    "desc0",
+    "desc1"
+  ],
+  "keypoints": 512,
+  "identity_matches": 503,
+  "translated_matches": 463,
+  "translation_median_error_px": 0.0,
+  "total_seconds": 7.025
+}
