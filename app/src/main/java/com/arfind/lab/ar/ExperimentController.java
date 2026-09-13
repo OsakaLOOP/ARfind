@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** 会话与命令在 GL 线程串行执行；推理及文件操作在单独工作线程串行执行。 */
 public final class ExperimentController implements CameraRenderer.Listener {
-    public enum State { LOADING, IDLE, MAPPING, FINALIZING, REFERENCE, RECALL, PROCESSING, HOSTING, EXPORTING, CLOSED }
+    public enum State { LOADING, IDLE, MAPPING, FINALIZING, RECOVERING_REFERENCE, REFERENCE, RECALL, PROCESSING, HOSTING, EXPORTING, CLOSED }
     public interface Ui { void update(Snapshot snapshot); void message(String text); int rotation(); }
     public record Snapshot(String state,String detail,String metrics,String tracking,int keyframes,int points,
                            boolean ready,boolean idle,boolean mapping,boolean referenceAvailable,boolean cloudConfigured,
@@ -57,7 +57,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private final List<TimedPose> cloudPoses=new ArrayList<>();
     private final List<Anchor> keyframeAnchors=new ArrayList<>();
     private Transform lastReferencePose;
-    private Transform referenceStartWorldPose;
+    private ReferenceFrame referenceFrame;
     public ExperimentController(Context context,Ui ui) {
         this.context=context.getApplicationContext(); this.ui=ui;
         bootCount=Settings.Global.getInt(context.getContentResolver(),Settings.Global.BOOT_COUNT,-1);
@@ -121,16 +121,28 @@ public final class ExperimentController implements CameraRenderer.Listener {
     public void startReference() {
         if(!requireIdleTracking()) return;
         if(map==null||points<24) { ui.message("地图有效三维点不足，请先完成建图"); return; }
+        referenceFrame=null;
         if(origin!=null&&originSession.equals(sessionId)&&origin.getTrackingState()==TrackingState.TRACKING) {
-            referenceStartWorldPose=FrameCapture.pose(latestFrame.getCamera().getPose()); beginWindow(State.REFERENCE); return;
+            referenceFrame=new ReferenceFrame(FrameCapture.pose(origin.getPose()).inverse());
+            beginWindow(State.REFERENCE); return;
         }
         try {
-            Observation observation=FrameCapture.copy(latestFrame); state=State.PROCESSING; detail="正在用已加载地图恢复参考位置"; workerBusy=true;
+            Observation observation=FrameCapture.copy(latestFrame); state=State.RECOVERING_REFERENCE; detail="正在用已加载地图恢复参考位置"; workerBusy=true;
+            cancelled.set(false);
+            MapData recoveringMap=map; String recoveringSession=sessionId;
             worker.execute(()->{
                 try {
-                    Geometry.Solution solution=localizer.locate(map,observation,()->false);
-                    post(()->{ workerBusy=false; if(solution==null) { state=State.IDLE; detail="参考位置恢复失败，请移动相机并保持纹理可见"; return; }
-                        referenceStartWorldPose=observation.worldFromCamera; lastReferencePose=solution.mapFromCamera; beginWindow(State.REFERENCE); });
+                    Geometry.Solution solution=localizer.locate(recoveringMap,observation,cancelled::get);
+                    post(()->{
+                        workerBusy=false;
+                        if(cancelled.get()||state!=State.RECOVERING_REFERENCE||!recoveringSession.equals(sessionId)) {
+                            if(state==State.RECOVERING_REFERENCE) { state=State.IDLE; detail="参考恢复已取消"; }
+                            return;
+                        }
+                        if(solution==null) { state=State.IDLE; detail="参考位置恢复失败，请移动相机并保持纹理可见"; return; }
+                        referenceFrame=ReferenceFrame.fromLocalization(solution.mapFromCamera,observation.worldFromCamera);
+                        beginWindow(State.REFERENCE);
+                    });
                 } catch(Exception e) { post(()->{ workerBusy=false; state=State.IDLE; detail="参考位置恢复失败："+error(e); }); }
             });
         } catch(Exception e) { failure(e); }
@@ -144,6 +156,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     }
     private void beginWindow(State target) {
         try {
+            if(target==State.REFERENCE&&referenceFrame==null) throw new IllegalStateException("参考坐标尚未恢复");
             trialId=UUID.randomUUID().toString(); observations.clear(); cloudPoses.clear(); trace=new JSONArray();
             trackingLost=0; unavailableImages=0; lastCaptureNs=0; lastReferencePose=null; windowStartNs=0;
             operationStartNs=SystemClock.elapsedRealtimeNanos(); cancelled.set(false); cloudState="未请求";
@@ -156,9 +169,10 @@ public final class ExperimentController implements CameraRenderer.Listener {
                 .put("model_manifest",new JSONArray(readAsset("models/manifest.json"))).put("ground_truth",JSONObject.NULL)
                 .put("map_keyframes",keyframes).put("map_points",points).put("inference_provider","CPU").put("inference_threads",3)
                 .put("cloud_anchor_id",map.cloudAnchorId);
+            if(target==State.REFERENCE) trial.put("reference_map_from_world",ExperimentStore.pose(referenceFrame.mapFromWorld));
             if(reference!=null) trial.put("reference_trial_id",reference.optString("trial_id"));
             persistCheckpoint(); state=target; detail=target==State.REFERENCE?"准备参考测量":"准备召回测量"; metrics="";
-        } catch(Exception e) { failure(e); }
+        } catch(Exception e) { state=State.IDLE; failure(e); }
     }
     private String readAsset(String name) throws IOException { try(InputStream in=context.getAssets().open(name)) { return new String(IoUtil.readAll(in),java.nio.charset.StandardCharsets.UTF_8); } }
     private void persistCheckpoint() throws JSONException {
@@ -251,10 +265,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
             if(now-windowStartNs>=ExperimentPolicy.WINDOW_NS) return;
             Transform worldFromCamera=FrameCapture.pose(frame.getCamera().getPose());
             JSONObject row=new JSONObject().put("camera_timestamp_ns",frame.getTimestamp()).put("elapsed_ns",now).put("world_from_camera",ExperimentStore.pose(worldFromCamera));
-            if(state==State.REFERENCE&&referenceStartWorldPose!=null) {
-                Transform base=lastReferencePose;
-                if(origin!=null&&originSession.equals(sessionId)&&origin.getTrackingState()==TrackingState.TRACKING) base=FrameCapture.pose(origin.getPose()).inverse();
-                lastReferencePose=base.times(referenceStartWorldPose.inverse()).times(worldFromCamera);
+            if(state==State.REFERENCE) {
+                lastReferencePose=referenceFrame.cameraPose(worldFromCamera);
                 row.put("map_from_camera",ExperimentStore.pose(lastReferencePose));
             } else if(state==State.RECALL&&cloudMode&&resolved!=null&&resolved.getTrackingState()==TrackingState.TRACKING) {
                 Transform pose=FrameCapture.pose(resolved.getPose()).inverse().times(worldFromCamera);
@@ -265,7 +277,12 @@ public final class ExperimentController implements CameraRenderer.Listener {
                 try { observations.add(FrameCapture.copy(frame)); lastCaptureNs=frame.getTimestamp(); }
                 catch(NotYetAvailableException e) { unavailableImages++; }
             }
-        } catch(Exception e) { abort("capture_error: "+error(e)); }
+        } catch(Exception e) {
+            android.util.Log.e("ARfind","观测采集失败，试次 "+trialId,e);
+            try { trial.put("exception_stack",android.util.Log.getStackTraceString(e)); }
+            catch(JSONException logError) { android.util.Log.e("ARfind","异常记录失败",logError); }
+            abort("capture_error: "+error(e));
+        }
     }
     private void finishWindow() {
         State kind=state; windowEndWall=System.currentTimeMillis(); windowEndElapsed=SystemClock.elapsedRealtime();
@@ -362,6 +379,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
         return value;
     }
     public void abort(String reason) {
+        if(state==State.RECOVERING_REFERENCE) { cancelled.set(true); detail="正在取消参考恢复"; return; }
         if(state==State.MAPPING) { stopMap(); return; }
         if(state==State.HOSTING) { if(hosting!=null) hosting.cancel(); hosting=null; state=State.IDLE; detail="托管已取消"; return; }
         if(state==State.PROCESSING) { cancelled.set(true); detail="正在取消，等待当前推理结束"; return; }
@@ -436,7 +454,11 @@ public final class ExperimentController implements CameraRenderer.Listener {
         ui.update(new Snapshot(state.name(),detail,metrics,info,keyframes,points,ready,state==State.IDLE,state==State.MAPPING,reference!=null,BuildConfig.CLOUD_CONFIGURED,
             Math.max(0,60_001-gapMs()),progress,map!=null&&points>=24&&state==State.IDLE,map!=null&&origin!=null&&originSession.equals(sessionId)&&BuildConfig.CLOUD_CONFIGURED));
     }
-    @Override public void failure(Exception e) { detail=error(e); }
+    @Override public void failure(Exception e) {
+        String message=error(e);
+        if(!message.equals(detail)) android.util.Log.e("ARfind","状态 "+state+"，会话 "+sessionId,e);
+        detail=message;
+    }
     private void post(Runnable callback) { if(!closed) callbacks.add(callback); }
     private static String error(Exception e) { return e.getClass().getSimpleName()+": "+(e.getMessage()==null?"未知错误":e.getMessage()); }
     private record TimedPose(long timestampNs,Transform mapFromCamera,Transform worldFromCamera,Geometry.Solution solution) {}
