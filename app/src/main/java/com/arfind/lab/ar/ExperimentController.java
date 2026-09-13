@@ -23,10 +23,13 @@ public final class ExperimentController implements CameraRenderer.Listener {
     public interface Ui { void update(Snapshot snapshot); void message(String text); int rotation(); }
     public record Snapshot(String state,String detail,String metrics,String tracking,int keyframes,int points,
                            boolean ready,boolean idle,boolean mapping,boolean referenceAvailable,boolean cloudConfigured,
-                           long remainingGapMs,float progress,boolean canReference,boolean canHost) {}
+                           long remainingGapMs,float progress,boolean canReference,boolean canHost,
+                           String performance,String computation,String geometry,boolean cameraPaused,boolean canPauseCamera) {}
     private final Context context;
     private final Ui ui;
+    private final PerformanceMonitor performance;
     private final ExecutorService worker=Executors.newSingleThreadExecutor(r->new Thread(r,"arfind-inference"));
+    private final ExecutorService historyWorker=Executors.newSingleThreadExecutor(r->new Thread(r,"arfind-history"));
     private final ConcurrentLinkedQueue<Runnable> callbacks=new ConcurrentLinkedQueue<>();
     private final AtomicBoolean cancelled=new AtomicBoolean();
     private volatile boolean closed;
@@ -38,7 +41,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private JSONObject reference;
     private LightGlueEngine engine;
     private Localizer localizer;
-    private ExperimentStore store;
+    private volatile ExperimentStore store;
     private State state=State.LOADING;
     private boolean ready,workerBusy,finishMap,cloudMode;
     private String sessionId=UUID.randomUUID().toString(),originSession="";
@@ -58,8 +61,15 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private final List<Anchor> keyframeAnchors=new ArrayList<>();
     private Transform lastReferencePose;
     private ReferenceFrame referenceFrame;
+    private boolean cameraPaused,finalGeometryFrozen;
+    private String phase="初始化",geometryHud="",workUnit="";
+    private int phaseCompleted,phaseTotal;
+    private long phaseStarted=SystemClock.elapsedRealtime(),computeStarted;
+    private JSONObject recoveryGeometry;
+    private String referenceRequestId;
     public ExperimentController(Context context,Ui ui) {
         this.context=context.getApplicationContext(); this.ui=ui;
+        performance=new PerformanceMonitor(this.context);
         bootCount=Settings.Global.getInt(context.getContentResolver(),Settings.Global.BOOT_COUNT,-1);
         worker.execute(()->{
             try {
@@ -76,18 +86,22 @@ public final class ExperimentController implements CameraRenderer.Listener {
         for(File dir:dirs) {
             File result=new File(dir,"result.json"); if(!result.exists()) continue;
             JSONObject value=ExperimentStore.readJson(result);
-            if(Set.of("capturing","processing").contains(value.optString("status"))) {
+            if(Set.of("capturing","processing","recovering_reference").contains(value.optString("status"))) {
                 value.put("status","interrupted_process"); value.put("recovered_wall_ms",System.currentTimeMillis()); ExperimentStore.writeJson(result,value);
             }
         }
     }
     public void attachSession(Session newSession) { session=newSession; sessionId=UUID.randomUUID().toString(); latestFrame=null; tracking="等待跟踪"; }
     public Session session() { return session; }
+    public boolean cameraActive() { return !cameraPaused; }
     public int rotation() { return ui.rotation(); }
     public void setCloudMode(boolean value) { if(state==State.IDLE) { cloudMode=value; detail=value?"Cloud Anchors 模式":"端侧 LightGlue 模式"; } }
     public boolean idle() { return state==State.IDLE; }
+    /** 每次点击代表一轮独立实验；首轮建立基准，后续轮次执行跨时间召回。 */
+    public void startExperiment() { if(reference==null) startReference(); else startRecall(); }
     public void startMap() {
         if(!requireIdleTracking()) return;
+        performance.begin("mapping"); resetProgress("等待关键帧");
         detachOrigin(); reference=null; map=new MapData(); map.sessionId=sessionId; map.createdWallMs=System.currentTimeMillis();
         origin=session.createAnchor(latestFrame.getCamera().getPose()); originSession=sessionId;
         keyframes=0; points=0; lastMapPose=null; lastMapSampleNs=0; finishMap=false; cancelled.set(false);
@@ -96,6 +110,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     public void stopMap() {
         if(state!=State.MAPPING) return;
         state=State.FINALIZING; finishMap=true; detail="正在完成地图";
+        finalGeometryFrozen=false; computeStarted=SystemClock.elapsedRealtime(); resetProgress(workerBusy?"等待当前关键帧完成":"准备地图复算");
         if(!workerBusy) persistMap();
     }
     private void persistMap() {
@@ -109,11 +124,17 @@ public final class ExperimentController implements CameraRenderer.Listener {
             }
         }
         detachKeyframeAnchors();
+        finalGeometryFrozen=true;
+        onProgress(new ComputeProgress("准备地图复算",0,saved.frames.size(),0,-1,-1,-1,-1,Double.NaN,Double.NaN));
         worker.execute(()->{
             try {
-                MapData finalMap=updatedPoses.isEmpty()?saved:localizer.refine(saved,updatedPoses);
+                MapData finalMap=updatedPoses.isEmpty()?saved:localizer.refine(saved,updatedPoses,this::onProgress);
+                onProgress(new ComputeProgress("地图文件写入",0,1,0,-1,-1,-1,-1,Double.NaN,Double.NaN));
+                long saveStart=SystemClock.elapsedRealtime();
                 store.saveMap(finalMap);
-                post(()->{ map=finalMap; workerBusy=false; finishMap=false; refreshCounts(); state=State.IDLE; detail=points>=24?"地图已保存":"地图已保存，有效三维点不足"; });
+                onProgress(new ComputeProgress("地图文件写入",1,1,SystemClock.elapsedRealtime()-saveStart,-1,-1,-1,-1,Double.NaN,Double.NaN));
+                ExperimentStore.writeJson(new File(store.root,"maps/"+finalMap.id+"/performance.json"),performance.snapshot(true));
+                post(()->{ map=finalMap; workerBusy=false; finishMap=false; refreshCounts(); state=State.IDLE; detail=points>=24?"地图已保存":"地图已保存，有效三维点不足"; completeProgress(); });
             }
             catch(Exception e) { post(()->{ workerBusy=false; finishMap=false; state=State.IDLE; detail="地图保存失败："+error(e); }); }
         });
@@ -121,18 +142,27 @@ public final class ExperimentController implements CameraRenderer.Listener {
     public void startReference() {
         if(!requireIdleTracking()) return;
         if(map==null||points<24) { ui.message("地图有效三维点不足，请先完成建图"); return; }
+        performance.begin("reference"); resetProgress("准备参考坐标"); recoveryGeometry=null;
+        referenceRequestId=UUID.randomUUID().toString();
         referenceFrame=null;
         if(origin!=null&&originSession.equals(sessionId)&&origin.getTrackingState()==TrackingState.TRACKING) {
             referenceFrame=new ReferenceFrame(FrameCapture.pose(origin.getPose()).inverse());
+            geometryHud="ARCore 参考 · 未执行几何匹配";
             beginWindow(State.REFERENCE); return;
         }
         try {
             Observation observation=FrameCapture.copy(latestFrame); state=State.RECOVERING_REFERENCE; detail="正在用已加载地图恢复参考位置"; workerBusy=true;
             cancelled.set(false);
+            computeStarted=SystemClock.elapsedRealtime(); resetProgress("SuperPoint 特征提取");
             MapData recoveringMap=map; String recoveringSession=sessionId;
+            String requestId=referenceRequestId; long requestWall=System.currentTimeMillis();
             worker.execute(()->{
                 try {
-                    Geometry.Solution solution=localizer.locate(recoveringMap,observation,cancelled::get);
+                    saveRecovery(requestId,recoveringMap.id,recoveringSession,requestWall,"recovering_reference",false,null);
+                    Geometry.Solution solution=localizer.locate(recoveringMap,observation,cancelled::get,this::onProgress);
+                    JSONObject recovered=solution==null?new JSONObject().put("status","failed"):solutionMetrics(solution);
+                    recovered.put("recovery_ms",SystemClock.elapsedRealtime()-computeStarted);
+                    if(cancelled.get()||solution==null) saveRecovery(requestId,recoveringMap.id,recoveringSession,requestWall,cancelled.get()?"cancelled":"reference_recovery_failed",true,recovered);
                     post(()->{
                         workerBusy=false;
                         if(cancelled.get()||state!=State.RECOVERING_REFERENCE||!recoveringSession.equals(sessionId)) {
@@ -140,10 +170,15 @@ public final class ExperimentController implements CameraRenderer.Listener {
                             return;
                         }
                         if(solution==null) { state=State.IDLE; detail="参考位置恢复失败，请移动相机并保持纹理可见"; return; }
+                        recoveryGeometry=recovered;
                         referenceFrame=ReferenceFrame.fromLocalization(solution.mapFromCamera,observation.worldFromCamera);
                         beginWindow(State.REFERENCE);
                     });
-                } catch(Exception e) { post(()->{ workerBusy=false; state=State.IDLE; detail="参考位置恢复失败："+error(e); }); }
+                } catch(Exception e) {
+                    try { saveRecovery(requestId,recoveringMap.id,recoveringSession,requestWall,"reference_recovery_error",true,new JSONObject().put("error",error(e))); }
+                    catch(Exception saveError) { android.util.Log.e("ARfind","参考恢复记录失败",saveError); }
+                    post(()->{ workerBusy=false; state=State.IDLE; detail="参考位置恢复失败："+error(e); });
+                }
             });
         } catch(Exception e) { failure(e); }
     }
@@ -152,12 +187,14 @@ public final class ExperimentController implements CameraRenderer.Listener {
         if(reference==null||map==null) { ui.message("请先完成参考测量"); return; }
         if(!ExperimentPolicy.recallAllowed(gapMs())) { ui.message("参考结束后需间隔超过 60 秒"); return; }
         if(cloudMode&&(!BuildConfig.CLOUD_CONFIGURED||map.cloudAnchorId.isEmpty())) { ui.message("请配置 API Key 并完成云端托管"); return; }
+        performance.begin("recall"); resetProgress("准备召回采集"); geometryHud=cloudMode?"Cloud Anchors · 服务未提供内点数据":"等待图像匹配";
         beginWindow(State.RECALL);
     }
     private void beginWindow(State target) {
         try {
             if(target==State.REFERENCE&&referenceFrame==null) throw new IllegalStateException("参考坐标尚未恢复");
-            trialId=UUID.randomUUID().toString(); observations.clear(); cloudPoses.clear(); trace=new JSONArray();
+            trialId=target==State.REFERENCE&&referenceRequestId!=null?referenceRequestId:UUID.randomUUID().toString(); referenceRequestId=null;
+            observations.clear(); cloudPoses.clear(); trace=new JSONArray();
             trackingLost=0; unavailableImages=0; lastCaptureNs=0; lastReferencePose=null; windowStartNs=0;
             operationStartNs=SystemClock.elapsedRealtimeNanos(); cancelled.set(false); cloudState="未请求";
             trial=new JSONObject().put("schema_version",1).put("trial_id",trialId).put("map_id",map.id)
@@ -170,11 +207,17 @@ public final class ExperimentController implements CameraRenderer.Listener {
                 .put("map_keyframes",keyframes).put("map_points",points).put("inference_provider","CPU").put("inference_threads",3)
                 .put("cloud_anchor_id",map.cloudAnchorId);
             if(target==State.REFERENCE) trial.put("reference_map_from_world",ExperimentStore.pose(referenceFrame.mapFromWorld));
-            if(reference!=null) trial.put("reference_trial_id",reference.optString("trial_id"));
-            persistCheckpoint(); state=target; detail=target==State.REFERENCE?"准备参考测量":"准备召回测量"; metrics="";
+            if(target==State.REFERENCE) trial.put("reference_geometry",recoveryGeometry==null?new JSONObject().put("source","arcore").put("match_rate",JSONObject.NULL).put("inlier_ratio",JSONObject.NULL):recoveryGeometry);
+            if(reference!=null) trial.put("previous_trial_id",reference.optString("trial_id"));
+            persistCheckpoint(); state=target; detail=target==State.REFERENCE?"准备参考测量":"准备召回测量"; metrics=""; resetProgress("等待首个跟踪帧");
         } catch(Exception e) { state=State.IDLE; failure(e); }
     }
     private String readAsset(String name) throws IOException { try(InputStream in=context.getAssets().open(name)) { return new String(IoUtil.readAll(in),java.nio.charset.StandardCharsets.UTF_8); } }
+    private void saveRecovery(String id,String mapId,String session,long wall,String status,boolean finished,JSONObject geometry) throws Exception {
+        store.saveTrial(id,new JSONObject().put("schema_version",1).put("trial_id",id).put("map_id",mapId).put("session_id",session)
+            .put("kind","reference").put("mode","lightglue_reference_recovery").put("status",status).put("created_wall_ms",wall)
+            .put("reference_geometry",geometry==null?JSONObject.NULL:geometry).put("performance",performance.snapshot(finished)));
+    }
     private void persistCheckpoint() throws JSONException {
         JSONObject value=new JSONObject(trial.toString()); String id=trialId;
         worker.execute(()->{ try { store.saveTrial(id,value); } catch(Exception e) { post(()->ui.message("实验检查点保存失败："+error(e))); } });
@@ -229,7 +272,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
             workerBusy=true; MapData building=map;
             worker.execute(()->{
                 try {
-                    localizer.addKeyframe(building,observation,pose);
+                    localizer.addKeyframe(building,observation,pose,this::onProgress);
                     store.saveImage(new File(store.root,"maps/"+building.id+"/keyframes"),String.format(Locale.ROOT,"%03d",building.frames.size()-1),observation);
                     // 每个完成的关键帧写入检查点，进程中断后可恢复已完成地图。
                     store.saveMap(building);
@@ -245,6 +288,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
             long now=SystemClock.elapsedRealtimeNanos();
             if(windowStartNs==0) {
                 windowStartNs=now; windowStartWall=System.currentTimeMillis();
+                resetProgress(state==State.REFERENCE?"参考采集":"召回采集");
                 trial.put("capture_start_wall_ms",windowStartWall).put("capture_start_elapsed_ns",windowStartNs).put("capture_start_camera_ns",frame.getTimestamp());
                 if(state==State.RECALL) {
                     trial.put("gap_ms",gapMs()).put("gap_clock",reference.getInt("boot_count")==bootCount?"elapsed_realtime":"wall_clock_after_boot")
@@ -287,6 +331,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private void finishWindow() {
         State kind=state; windowEndWall=System.currentTimeMillis(); windowEndElapsed=SystemClock.elapsedRealtime();
         cancelResolve(); state=State.PROCESSING; detail="采集完成，正在计算与保存";
+        computeStarted=SystemClock.elapsedRealtime(); resetProgress("准备处理观测");
         List<Observation> captured=new ArrayList<>(observations); List<TimedPose> cloudResults=new ArrayList<>(cloudPoses);
         Transform referencePose=lastReferencePose; String id=trialId; JSONObject record=trial;
         JSONArray traceCopy=trace; boolean useCloud=cloudMode; MapData savedMap=map; JSONObject ref=reference;
@@ -309,11 +354,13 @@ public final class ExperimentController implements CameraRenderer.Listener {
                     else {
                         List<Observation> selected=selectQueries(captured);
                         for(int i=0;i<selected.size()&&!cancelled.get();i++) {
+                            int queryIndex=i+1; post(()->workUnit="观测 "+queryIndex+"/"+selected.size());
+                            performance.event("query_begin",new JSONObject().put("index",i).put("timestamp_ns",selected.get(i).timestampNs));
                             Observation observation=selected.get(i); long start=SystemClock.elapsedRealtimeNanos();
-                            Geometry.Solution solution=localizer.locate(savedMap,observation,cancelled::get);
+                            Geometry.Solution solution=localizer.locate(savedMap,observation,cancelled::get,this::onProgress);
                             JSONObject item=new JSONObject().put("camera_timestamp_ns",observation.timestampNs).put("inference_ms",(SystemClock.elapsedRealtimeNanos()-start)/1e6)
                                 .put("status",solution==null?"no_geometric_solution":"localized");
-                            if(solution!=null) { TimedPose p=new TimedPose(observation.timestampNs,solution.mapFromCamera,observation.worldFromCamera,solution); poses.add(p); item.put("pose",poseResult(p)); }
+                            if(solution!=null) { TimedPose p=new TimedPose(observation.timestampNs,solution.mapFromCamera,observation.worldFromCamera,solution); poses.add(p); item.put("pose",poseResult(p)).put("geometry",solutionMetrics(solution)); }
                             results.put(item); store.saveImage(directory,"query-"+i,observation);
                             int done=i+1; post(()->detail="正在定位 · "+done+" / "+selected.size());
                         }
@@ -342,18 +389,28 @@ public final class ExperimentController implements CameraRenderer.Listener {
                             .put("alignment_max_translation_m",maxT).put("alignment_max_rotation_deg",maxR);
                         display=String.format(Locale.CHINA,"位移 %.2f cm   旋转 %.2f°\nXYZ  %.2f  %.2f  %.2f cm\n一致观测 %d/%d   对齐差 %.2f cm / %.2f°",delta.distance(Transform.identity())*100,delta.rotationDegrees(Transform.identity()),delta.m[12]*100,delta.m[13]*100,delta.m[14]*100,consistent.size(),poses.size(),maxT*100,maxR);
                         if(result.solution!=null) display+=String.format(Locale.CHINA,"\n内点 %d/%d   重投影 %.2f px",result.solution.inliers,result.solution.matches,result.solution.reprojectionRms);
+                        newReference=new JSONObject().put("schema_version",1).put("trial_id",id).put("map_id",savedMap.id).put("session_id",sessionId)
+                            .put("boot_count",bootCount).put("end_wall_ms",endWall).put("end_elapsed_ms",endElapsed)
+                            .put("map_from_camera",ExperimentStore.pose(result.mapFromCamera));
+                        record.put("next_round_reference",newReference);
+                        store.saveReference(newReference);
                     }
                 }
                 JSONArray images=new JSONArray();
                 for(Observation o:captured) images.put(new JSONObject().put("timestamp_ns",o.timestampNs).put("width",o.width).put("height",o.height).put("fx",o.fx).put("fy",o.fy).put("cx",o.cx).put("cy",o.cy).put("world_from_camera",ExperimentStore.pose(o.worldFromCamera)));
                 record.put("images",images);
+                onProgress(new ComputeProgress("观测视频编码",0,1,0,-1,-1,-1,-1,Double.NaN,Double.NaN));
+                long videoStart=SystemClock.elapsedRealtime();
                 try { VideoWriter.write(new File(directory,"observation.mp4"),captured); record.put("video","observation.mp4"); }
                 catch(Exception e) { record.put("video_error",error(e)); }
+                record.put("video_encoding_ms",SystemClock.elapsedRealtime()-videoStart);
+                onProgress(new ComputeProgress("记录写入",0,1,0,-1,-1,-1,-1,Double.NaN,Double.NaN));
+                record.put("performance",performance.snapshot(true));
                 record.put("total_processing_ms",(SystemClock.elapsedRealtimeNanos()-computationStart)/1e6); store.saveTrial(id,record);
                 JSONObject finalReference=newReference; String finalDisplay=display;
-                post(()->{ workerBusy=false; if(finalReference!=null) reference=finalReference; state=State.IDLE; detail="试次 "+id.substring(0,8)+" 已保存"; metrics=finalDisplay; });
+                post(()->{ workerBusy=false; if(finalReference!=null) reference=finalReference; state=State.IDLE; detail="试次 "+id.substring(0,8)+" 已保存"; metrics=finalDisplay; completeProgress(); });
             } catch(Exception e) {
-                try { record.put("status","processing_error").put("error",error(e)); store.saveTrial(id,record); }
+                try { record.put("status","processing_error").put("error",error(e)).put("performance",performance.snapshot(true)); store.saveTrial(id,record); }
                 catch(Exception saveError) { post(()->ui.message("错误记录保存失败："+error(saveError))); }
                 post(()->{ workerBusy=false; state=State.IDLE; detail="处理失败："+error(e); });
             }
@@ -375,7 +432,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private static JSONObject poseResult(TimedPose p) throws JSONException {
         JSONObject value=new JSONObject().put("camera_timestamp_ns",p.timestampNs).put("map_from_camera",ExperimentStore.pose(p.mapFromCamera))
             .put("map_from_world",ExperimentStore.pose(p.mapFromCamera.times(p.worldFromCamera.inverse())));
-        if(p.solution!=null) value.put("matches",p.solution.matches).put("inliers",p.solution.inliers).put("reprojection_rms_px",p.solution.reprojectionRms).put("inlier_coverage",p.solution.coverage);
+        if(p.solution!=null) value.put("matches",p.solution.matches).put("inliers",p.solution.inliers).put("inlier_ratio",(double)p.solution.inliers/p.solution.matches).put("reprojection_rms_px",p.solution.reprojectionRms).put("inlier_coverage",p.solution.coverage);
         return value;
     }
     public void abort(String reason) {
@@ -385,19 +442,19 @@ public final class ExperimentController implements CameraRenderer.Listener {
         if(state==State.PROCESSING) { cancelled.set(true); detail="正在取消，等待当前推理结束"; return; }
         if(state!=State.REFERENCE&&state!=State.RECALL) return;
         cancelResolve();
-        try { trial.put("status",reason).put("trace",trace).put("captured_images",observations.size()); persistCheckpoint(); }
+        try { trial.put("status",reason).put("trace",trace).put("captured_images",observations.size()).put("performance",performance.snapshot(true)); persistCheckpoint(); }
         catch(JSONException e) { ui.message(error(e)); }
         observations.clear(); state=State.IDLE; detail="测量已中断："+reason;
     }
     public void pause() {
         abort("interrupted_background");
-        if(session!=null) session.pause(); latestFrame=null; tracking="相机已暂停";
+        if(session!=null&&!cameraPaused) session.pause(); latestFrame=null; tracking="相机已暂停";
     }
-    public void resume() throws Exception { if(session!=null) session.resume(); }
+    public void resume() throws Exception { if(session!=null&&!cameraPaused) session.resume(); }
     public void resetSession() {
         if(state!=State.IDLE) { ui.message("请等待操作结束"); return; }
         detachOrigin(); cancelResolve(); if(session!=null) { session.pause(); session.close(); session=null; }
-        latestFrame=null; lastFrameNs=0; sessionId=UUID.randomUUID().toString(); detail="会话已关闭";
+        latestFrame=null; lastFrameNs=0; cameraPaused=false; sessionId=UUID.randomUUID().toString(); detail="会话已关闭";
     }
     public void export(OutputStream output) {
         if(state!=State.IDLE||store==null) { try { output.close(); } catch(IOException ignored) {} ui.message("请等待当前操作完成"); return; }
@@ -407,7 +464,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
         });
     }
     public void history(java.util.function.Consumer<JSONArray> consumer) {
-        worker.execute(()->{
+        historyWorker.execute(()->{
             JSONArray rows=new JSONArray();
             try {
                 if(store!=null) {
@@ -416,11 +473,16 @@ public final class ExperimentController implements CameraRenderer.Listener {
                         Arrays.sort(folders,Comparator.comparingLong(File::lastModified).reversed());
                         for(File folder:folders) {
                             File file=new File(folder,"result.json"); if(!file.exists()) continue;
-                            JSONObject value=ExperimentStore.readJson(file);
+                            JSONObject value;
+                            synchronized(store) { value=ExperimentStore.readJson(file); }
                             String date=new java.text.SimpleDateFormat("MM-dd HH:mm:ss",Locale.CHINA).format(new Date(value.optLong("created_wall_ms")));
-                            String label=date+"  "+value.optString("mode")+"\n"+value.optString("status");
+                            String mapId=value.optString("map_id");
+                            String label=date+"  "+value.optString("mode")+"\n地图 "+mapId.substring(0,Math.min(8,mapId.length()))+" · "+value.optString("status");
                             if(value.has("displacement_m")) label+=String.format(Locale.CHINA," · %.2f cm / %.2f°",value.optDouble("displacement_m")*100,value.optDouble("rotation_deg"));
+                            if(value.has("total_processing_ms")) label+=String.format(Locale.CHINA,"\n处理 %.2f s",value.optDouble("total_processing_ms")/1000);
                             JSONObject concise=new JSONObject(value.toString()); concise.remove("trace"); concise.remove("images");
+                            JSONObject perf=concise.optJSONObject("performance");
+                            if(perf!=null) { perf.remove("samples"); perf.remove("events"); }
                             rows.put(new JSONObject().put("id",folder.getName().substring(0,8)).put("label",label).put("detail",concise.toString(2)));
                         }
                     }
@@ -431,6 +493,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
     }
     public void close() {
         abort("interrupted_destroy"); closed=true; state=State.CLOSED; cancelled.set(true);
+        performance.close();
+        historyWorker.shutdown();
         detachOrigin(); cancelResolve(); if(hosting!=null) hosting.cancel();
         if(session!=null) { session.close(); session=null; }
         worker.execute(()->{ if(engine!=null) try { engine.close(); } catch(Exception ignored) {} }); worker.shutdown();
@@ -445,14 +509,54 @@ public final class ExperimentController implements CameraRenderer.Listener {
     }
     private boolean requireIdleTracking() {
         if(state!=State.IDLE||!ready) { ui.message("请等待当前操作完成"); return false; }
+        if(cameraPaused) { ui.message("请先恢复相机"); return false; }
         if(session==null||latestFrame==null||latestFrame.getCamera().getTrackingState()!=TrackingState.TRACKING) { ui.message("请等待相机稳定跟踪"); return false; }
         return true;
     }
     private void publish(long now) {
-        float progress=(state==State.REFERENCE||state==State.RECALL)&&windowStartNs!=0?Math.min(1,(float)(now-windowStartNs)/ExperimentPolicy.WINDOW_NS):0;
-        String info=String.format(Locale.CHINA,"%s · %.1f fps · AR 点云 %d",tracking,fps,pointCloudCount);
+        boolean capturing=state==State.REFERENCE||state==State.RECALL;
+        float progress=capturing&&windowStartNs!=0?Math.min(1,(float)(now-windowStartNs)/ExperimentPolicy.WINDOW_NS):phaseTotal>0?(float)phaseCompleted/phaseTotal:0;
+        String info=cameraPaused?"相机已暂停 · 后台计算继续":String.format(Locale.CHINA,"%s · %.1f fps · AR 点云 %d",tracking,fps,pointCloudCount);
+        String computation=phase+(phaseTotal>0?" "+phaseCompleted+"/"+phaseTotal:"")
+            +String.format(Locale.CHINA," · %.1f s",(SystemClock.elapsedRealtime()-phaseStarted)/1000.0);
+        if(capturing&&windowStartNs!=0) computation=phase+String.format(Locale.CHINA," · %.1f / 3.0 s",Math.min(3,(now-windowStartNs)/1e9));
+        else if(state==State.IDLE) computation=phase;
+        if(!workUnit.isEmpty()) computation=workUnit+"\n"+computation;
         ui.update(new Snapshot(state.name(),detail,metrics,info,keyframes,points,ready,state==State.IDLE,state==State.MAPPING,reference!=null,BuildConfig.CLOUD_CONFIGURED,
-            Math.max(0,60_001-gapMs()),progress,map!=null&&points>=24&&state==State.IDLE,map!=null&&origin!=null&&originSession.equals(sessionId)&&BuildConfig.CLOUD_CONFIGURED));
+            Math.max(0,60_001-gapMs()),progress,map!=null&&points>=24&&state==State.IDLE,map!=null&&origin!=null&&originSession.equals(sessionId)&&BuildConfig.CLOUD_CONFIGURED,
+            performance.hud(),computation,geometryHud,cameraPaused,canPauseCamera()));
+    }
+    private boolean canPauseCamera() { return state==State.PROCESSING||(state==State.FINALIZING&&finalGeometryFrozen); }
+    public void toggleCamera() {
+        if(session==null) return;
+        if(!cameraPaused&&!canPauseCamera()) { ui.message("图像采集完成或地图位姿固定后可暂停相机"); return; }
+        try {
+            if(cameraPaused) session.resume(); else session.pause();
+            cameraPaused=!cameraPaused; latestFrame=null; lastFrameNs=0; fps=0;
+            performance.event(cameraPaused?"camera_paused":"camera_resumed",new JSONObject());
+            tracking=cameraPaused?"相机已暂停":"等待跟踪";
+        } catch(Exception e) { failure(e); }
+    }
+    private void resetProgress(String label) {
+        phase=label; phaseStarted=SystemClock.elapsedRealtime(); phaseCompleted=0; phaseTotal=0; workUnit="";
+    }
+    private void completeProgress() {
+        phase=String.format(Locale.CHINA,"处理完成 · %.2f s",computeStarted>0?(SystemClock.elapsedRealtime()-computeStarted)/1000.0:0);
+        phaseCompleted=1; phaseTotal=1; workUnit="";
+    }
+    private void onProgress(ComputeProgress value) {
+        try { performance.event(value.stage(),value.json()); }
+        catch(JSONException e) { android.util.Log.e("ARfind","阶段记录失败",e); }
+        post(()->{
+            if(value.stage().equals("地图复算")) workUnit="地图关键帧 "+value.completed()+"/"+value.total();
+            if(!phase.equals(value.stage())||value.completed()==0) phaseStarted=SystemClock.elapsedRealtime();
+            phase=value.stage(); phaseCompleted=value.completed(); phaseTotal=value.total();
+            String quality=value.quality(); if(!quality.isEmpty()) geometryHud=quality;
+        });
+    }
+    private static JSONObject solutionMetrics(Geometry.Solution solution) throws JSONException {
+        return new JSONObject().put("source","lightglue_pnp").put("correspondences_3d_2d",solution.matches).put("inliers",solution.inliers)
+            .put("inlier_ratio",(double)solution.inliers/solution.matches).put("reprojection_rms_px",solution.reprojectionRms).put("coverage",solution.coverage);
     }
     @Override public void failure(Exception e) {
         String message=error(e);

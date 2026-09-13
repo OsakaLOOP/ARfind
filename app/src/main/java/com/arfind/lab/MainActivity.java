@@ -33,10 +33,15 @@ public final class MainActivity extends Activity implements ExperimentController
         public void onDisplayRemoved(int displayId) {}
         public void onDisplayChanged(int displayId) { updateRotation(); }
     };
-    private TextView status,tracking,mapSummary,result,recordStatus;
+    private TextView status,tracking,mapSummary,result,recordStatus,performanceHud,computeHud,geometryHud,cameraOff;
     private ProgressBar progress;
-    private Button mapButton,referenceButton,recallButton,experimentTab,recordTab;
-    private ImageButton stopButton,menuButton;
+    private Button mapButton,experimentButton,experimentTab,recordTab;
+    private ImageButton stopButton,menuButton,cameraButton;
+    private boolean slowRender;
+    private final android.os.Handler renderHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable renderHeartbeat=new Runnable() {
+        public void run() { if(resumed&&slowRender) { cameraView.requestRender(); renderHandler.postDelayed(this,250); } }
+    };
     private RadioButton localMode,cloudMode;
     private boolean resumed,installRequested,recordsVisible,selectedCloudMode;
     private volatile int displayRotation;
@@ -71,6 +76,12 @@ public final class MainActivity extends Activity implements ExperimentController
         FrameLayout.LayoutParams trackingParams=new FrameLayout.LayoutParams(-1,-2,Gravity.TOP); preview.addView(tracking,trackingParams);
         TextView cameraLabel=text("CAMERA  /  ARCORE",11,Color.WHITE); cameraLabel.setPadding(dp(12),dp(6),dp(12),dp(6)); cameraLabel.setBackgroundColor(0x99151719);
         preview.addView(cameraLabel,new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.START));
+        cameraOff=text("相机已暂停",18,TEXT); cameraOff.setGravity(Gravity.CENTER); cameraOff.setVisibility(View.GONE);
+        preview.addView(cameraOff,new FrameLayout.LayoutParams(-1,-1));
+        LinearLayout hud=new LinearLayout(this); hud.setOrientation(LinearLayout.VERTICAL); hud.setPadding(dp(12),dp(8),dp(12),dp(8)); hud.setBackgroundColor(0xdd151719);
+        performanceHud=text("",12,MUTED); computeHud=text("",13,TEXT); geometryHud=text("",12,ACCENT);
+        hud.addView(performanceHud); hud.addView(computeHud); hud.addView(geometryHud);
+        FrameLayout.LayoutParams hudParams=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM); hudParams.bottomMargin=dp(30); preview.addView(hud,hudParams);
         controlScroll=new ScrollView(this); controlScroll.setFillViewport(false); controlScroll.setBackgroundColor(BACKGROUND);
         int screenHeight=(int)(getResources().getDisplayMetrics().heightPixels/getResources().getDisplayMetrics().density);
         experiment.addView(controlScroll,landscape?new LinearLayout.LayoutParams(dp(320),-1):new LinearLayout.LayoutParams(-1,dp(Math.min(310,Math.max(245,screenHeight*2/5)))));
@@ -91,8 +102,10 @@ public final class MainActivity extends Activity implements ExperimentController
         });
         mapping.addView(mapButton,new LinearLayout.LayoutParams(0,dp(50),1)); stopButton=icon(android.R.drawable.ic_menu_close_clear_cancel,"停止当前操作",()->cameraView.queueEvent(()->controller.abort("cancelled_by_user")));
         mapping.addView(stopButton,new LinearLayout.LayoutParams(dp(50),dp(50))); controls.addView(mapping);
-        LinearLayout measurements=row(); referenceButton=command("参考 · 3 秒",()->cameraView.queueEvent(controller::startReference)); recallButton=command("召回 · 3 秒",()->cameraView.queueEvent(controller::startRecall));
-        measurements.addView(referenceButton,new LinearLayout.LayoutParams(0,dp(50),1)); measurements.addView(recallButton,new LinearLayout.LayoutParams(0,dp(50),1)); controls.addView(measurements);
+        cameraButton=icon(android.R.drawable.ic_menu_camera,"暂停相机",()->cameraView.queueEvent(controller::toggleCamera));
+        mapping.addView(cameraButton,new LinearLayout.LayoutParams(dp(50),dp(50)));
+        LinearLayout measurements=row(); experimentButton=command("开始实验 · 3 秒",()->cameraView.queueEvent(controller::startExperiment));
+        measurements.addView(experimentButton,new LinearLayout.LayoutParams(0,dp(50),1)); controls.addView(measurements);
         result=text("",13,ACCENT); result.setPadding(0,dp(6),0,0); controls.addView(result);
         records=new ScrollView(this); records.setBackgroundColor(BACKGROUND); records.setFillViewport(true);
         recordRows=new LinearLayout(this); recordRows.setOrientation(LinearLayout.VERTICAL); recordRows.setPadding(dp(16),dp(12),dp(16),dp(20)); records.addView(recordRows); body.addView(records,new FrameLayout.LayoutParams(-1,-1));
@@ -153,7 +166,7 @@ public final class MainActivity extends Activity implements ExperimentController
         try {
             if(ArCoreApk.getInstance().requestInstall(this,!installRequested)==ArCoreApk.InstallStatus.INSTALL_REQUESTED) { installRequested=true; return; }
             if(controller.session()==null) controller.attachSession(createSession());
-            controller.resume(); cameraView.onResume();
+            controller.resume(); cameraView.onResume(); if(slowRender) { renderHandler.removeCallbacks(renderHeartbeat); renderHandler.post(renderHeartbeat); }
         } catch(Exception e) { cameraView.onResume(); message("ARCore 启动失败："+e.getClass().getSimpleName()+" "+e.getMessage()); }
     }
     private Session createSession() throws Exception {
@@ -165,7 +178,7 @@ public final class MainActivity extends Activity implements ExperimentController
             session.configure(config); return session;
         } catch(Exception e) { session.close(); throw e; }
     }
-    @Override protected void onPause() { resumed=false; displayManager.unregisterDisplayListener(displayListener); cameraView.onPause(); controller.pause(); super.onPause(); }
+    @Override protected void onPause() { resumed=false; renderHandler.removeCallbacks(renderHeartbeat); displayManager.unregisterDisplayListener(displayListener); cameraView.onPause(); controller.pause(); super.onPause(); }
     @Override protected void onDestroy() { controller.close(); super.onDestroy(); }
     @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] results) {
         super.onRequestPermissionsResult(requestCode,permissions,results);
@@ -197,10 +210,22 @@ public final class MainActivity extends Activity implements ExperimentController
         runOnUiThread(()->{
             if(isFinishing()) return; latest=snapshot;
             status.setText(snapshot.detail()); tracking.setText(snapshot.tracking()); mapSummary.setText("关键帧 "+snapshot.keyframes()+"   三维点 "+snapshot.points());
+            performanceHud.setText(snapshot.performance()); computeHud.setText(snapshot.computation()); geometryHud.setText(snapshot.geometry());
+            cameraOff.setVisibility(snapshot.cameraPaused()?View.VISIBLE:View.GONE);
+            cameraButton.setEnabled(snapshot.cameraPaused()||snapshot.canPauseCamera());
+            cameraButton.setColorFilter(snapshot.cameraPaused()?ACCENT:TEXT);
+            cameraButton.setAlpha(cameraButton.isEnabled()?1f:0.35f);
+            cameraButton.setContentDescription(snapshot.cameraPaused()?"恢复相机":"暂停相机"); cameraButton.setTooltipText(snapshot.cameraPaused()?"恢复相机":"采集后的计算与地图复算可暂停相机");
+            if(slowRender!=snapshot.cameraPaused()) {
+                slowRender=snapshot.cameraPaused(); cameraView.setRenderMode(slowRender?GLSurfaceView.RENDERMODE_WHEN_DIRTY:GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+                renderHandler.removeCallbacks(renderHeartbeat); if(slowRender&&resumed) renderHandler.post(renderHeartbeat);
+            }
             progress.setProgress((int)(snapshot.progress()*1000));
-            mapButton.setText(snapshot.mapping()?"完成建图":"开始建图"); mapButton.setEnabled((snapshot.idle()&&snapshot.ready())||snapshot.mapping()); referenceButton.setEnabled(snapshot.idle()&&snapshot.ready()&&snapshot.canReference());
-            recallButton.setEnabled(snapshot.idle()&&snapshot.ready()&&snapshot.referenceAvailable()&&snapshot.remainingGapMs()==0);
-            recallButton.setText(snapshot.referenceAvailable()&&snapshot.remainingGapMs()>0?"等待 "+((snapshot.remainingGapMs()+999)/1000)+" 秒":"召回 · 3 秒");
+            mapButton.setText(snapshot.mapping()?"完成建图":"开始建图"); mapButton.setEnabled((snapshot.idle()&&snapshot.ready())||snapshot.mapping());
+            experimentButton.setEnabled(snapshot.idle()&&snapshot.ready()&&(!snapshot.referenceAvailable()||snapshot.remainingGapMs()==0));
+            if(!snapshot.referenceAvailable()) experimentButton.setText("建立基准 · 3 秒");
+            else if(snapshot.remainingGapMs()>0) { experimentButton.setEnabled(false); experimentButton.setText("等待 "+((snapshot.remainingGapMs()+999)/1000)+" 秒"); }
+            else experimentButton.setText("开始下一轮 · 3 秒");
             stopButton.setEnabled(!snapshot.idle()&&!snapshot.state().equals("LOADING")&&!snapshot.state().equals("EXPORTING"));
             localMode.setEnabled(snapshot.idle()); cloudMode.setEnabled(snapshot.idle()&&snapshot.cloudConfigured());
             String firstLine=snapshot.metrics().split("\n",2)[0]; result.setText(firstLine);

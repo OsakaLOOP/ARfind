@@ -11,6 +11,7 @@ import javax.microedition.khronos.opengles.GL10;
 public final class CameraRenderer implements GLSurfaceView.Renderer {
     public interface Listener {
         Session session();
+        boolean cameraActive();
         void frame(Frame frame);
         void tick();
         void failure(Exception error);
@@ -44,7 +45,7 @@ public final class CameraRenderer implements GLSurfaceView.Renderer {
     public void onDrawFrame(GL10 gl) {
         GLES30.glClearColor(0.04f,0.05f,0.05f,1); GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT|GLES30.GL_DEPTH_BUFFER_BIT);
         try {
-            listener.tick(); Session session=listener.session(); if(session==null) return;
+            listener.tick(); Session session=listener.session(); if(session==null||!listener.cameraActive()) return;
             if(boundSession!=session) { session.setCameraTextureName(texture); boundSession=session; }
             session.setDisplayGeometry(listener.rotation(),width,height);
             Frame frame=session.update();
