@@ -35,6 +35,26 @@ public final class ExperimentStore {
     }
     public File trialDirectory(String id) throws IOException { File dir=new File(root,"trials/"+id); ensure(dir); return dir; }
     public synchronized void saveTrial(String id,JSONObject result) throws Exception { writeJson(new File(trialDirectory(id),"result.json"),result); }
+    public List<JSONObject> readTrials() throws Exception {
+        List<JSONObject> values=new ArrayList<>(); File[] folders=new File(root,"trials").listFiles();
+        if(folders==null) return values;
+        for(File folder:folders) {
+            File file=new File(folder,"result.json"); if(!file.exists()) continue;
+            try { synchronized(this) { values.add(readJson(file)); } }
+            catch(Exception e) { android.util.Log.e("ARfind","试次读取失败："+folder.getName(),e); }
+        }
+        values.sort(Comparator.comparingLong((JSONObject r)->r.optLong("created_wall_ms")).reversed());
+        return values;
+    }
+    public JSONObject latestRound(String mapId) throws Exception {
+        for(JSONObject value:readTrials()) if(mapId.equals(value.optString("map_id"))&&value.optInt("schema_version")>=2) return value;
+        return null;
+    }
+    public JSONObject latestSuccessfulRound(String mapId) throws Exception {
+        for(JSONObject value:readTrials()) if(mapId.equals(value.optString("map_id"))&&value.optInt("schema_version")>=2
+            &&"localized".equals(value.optString("status"))&&value.optJSONObject("map_from_camera")!=null) return value;
+        return null;
+    }
     public void saveImage(File folder,String name,Observation observation) throws IOException {
         ensure(folder); int[] pixels=new int[observation.gray.length];
         for(int i=0;i<pixels.length;i++) { int y=observation.gray[i]&255; pixels[i]=0xff000000|(y<<16)|(y<<8)|y; }

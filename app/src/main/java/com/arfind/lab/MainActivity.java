@@ -46,6 +46,9 @@ public final class MainActivity extends Activity implements ExperimentController
     private boolean resumed,installRequested,recordsVisible,selectedCloudMode;
     private volatile int displayRotation;
     private ExperimentController.Snapshot latest;
+    private JSONArray historyRecords=new JSONArray();
+    private String selectedMap="";
+    private int historyGeneration;
     @Override public void onCreate(Bundle state) {
         super.onCreate(state); getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setDecorFitsSystemWindows(false);
@@ -104,7 +107,7 @@ public final class MainActivity extends Activity implements ExperimentController
         mapping.addView(stopButton,new LinearLayout.LayoutParams(dp(50),dp(50))); controls.addView(mapping);
         cameraButton=icon(android.R.drawable.ic_menu_camera,"暂停相机",()->cameraView.queueEvent(controller::toggleCamera));
         mapping.addView(cameraButton,new LinearLayout.LayoutParams(dp(50),dp(50)));
-        LinearLayout measurements=row(); experimentButton=command("开始实验 · 3 秒",()->cameraView.queueEvent(controller::startExperiment));
+        LinearLayout measurements=row(); experimentButton=command("单次定位",()->cameraView.queueEvent(controller::startExperiment));
         measurements.addView(experimentButton,new LinearLayout.LayoutParams(0,dp(50),1)); controls.addView(measurements);
         result=text("",13,ACCENT); result.setPadding(0,dp(6),0,0); controls.addView(result);
         records=new ScrollView(this); records.setBackgroundColor(BACKGROUND); records.setFillViewport(true);
@@ -114,18 +117,46 @@ public final class MainActivity extends Activity implements ExperimentController
     private void showRecords(boolean value) {
         recordsVisible=value; records.setVisibility(value?View.VISIBLE:View.GONE);
         experimentTab.setTextColor(value?MUTED:ACCENT); recordTab.setTextColor(value?ACCENT:MUTED);
-        if(value) { recordRows.removeAllViews(); recordStatus=text("正在读取实验记录",15,TEXT); recordRows.addView(recordStatus); cameraView.queueEvent(()->controller.history(this::renderHistory)); }
+        if(value) refreshHistory();
+    }
+    private void refreshHistory() {
+        int request=++historyGeneration;
+        recordRows.removeAllViews(); recordRows.addView(text("正在读取实验记录",15,TEXT));
+        controller.history(values->runOnUiThread(()->{
+            if(isFinishing()||!recordsVisible||request!=historyGeneration) return;
+            historyRecords=values; renderHistory(values);
+        }));
     }
     private void renderHistory(JSONArray values) {
         runOnUiThread(()->{
             if(isFinishing()||!recordsVisible) return;
-            recordRows.removeAllViews(); recordStatus=text("实验记录 · "+values.length(),18,TEXT); recordRows.addView(recordStatus);
-            if(latest!=null&&!latest.metrics().isEmpty()) { TextView summary=text(latest.metrics(),15,ACCENT); summary.setPadding(0,dp(16),0,dp(16)); recordRows.addView(summary); }
+            recordRows.removeAllViews();
+            LinearLayout toolbar=row(); recordStatus=text("实验记录 · "+values.length(),18,TEXT); toolbar.addView(recordStatus,new LinearLayout.LayoutParams(0,dp(48),1));
+            toolbar.addView(icon(android.R.drawable.ic_popup_sync,"刷新记录",this::refreshHistory),new LinearLayout.LayoutParams(dp(48),dp(48))); recordRows.addView(toolbar);
+            java.util.List<String> maps=new java.util.ArrayList<>(); maps.add("");
+            java.util.List<String> labels=new java.util.ArrayList<>(); labels.add("全部地图");
+            for(int i=0;i<values.length();i++) {
+                String map=values.optJSONObject(i).optString("map_id");
+                if(!maps.contains(map)) { maps.add(map); labels.add("地图 "+map.substring(0,Math.min(8,map.length()))); }
+            }
+            Spinner filter=new Spinner(this); ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels); filter.setAdapter(adapter);
+            int selected=Math.max(0,maps.indexOf(selectedMap)); filter.setSelection(selected); recordRows.addView(filter,new LinearLayout.LayoutParams(-1,dp(48)));
+            filter.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                public void onNothingSelected(AdapterView<?> parent) {}
+                public void onItemSelected(AdapterView<?> parent,View view,int position,long id) {
+                    if(!maps.get(position).equals(selectedMap)) { selectedMap=maps.get(position); renderHistory(historyRecords); }
+                }
+            });
             if(values.length()==0) { TextView empty=text("暂无已保存试次",14,MUTED); empty.setPadding(0,dp(20),0,0); recordRows.addView(empty); }
             for(int i=0;i<values.length();i++) {
                 JSONObject item=values.optJSONObject(i); if(item==null) continue;
-                TextView row=text(item.optString("label"),14,TEXT); row.setPadding(0,dp(16),0,dp(16)); row.setBackgroundResource(android.R.drawable.list_selector_background);
-                row.setOnClickListener(v->showRecord(item)); recordRows.addView(row,new LinearLayout.LayoutParams(-1,-2));
+                if(!selectedMap.isEmpty()&&!selectedMap.equals(item.optString("map_id"))) continue;
+                TextView heading=text(item.optString("title"),16,TEXT); heading.setTypeface(null,Typeface.BOLD); heading.setPadding(0,dp(20),0,dp(8)); recordRows.addView(heading);
+                TextView meta=text("地图 "+item.optString("map_id").substring(0,Math.min(8,item.optString("map_id").length()))+" · "+item.optString("metadata"),12,MUTED); recordRows.addView(meta);
+                TextView movement=text(item.optString("movement"),16,ACCENT); movement.setPadding(0,dp(12),0,dp(8)); movement.setTextIsSelectable(true); recordRows.addView(movement);
+                recordRows.addView(text(item.optString("quality"),13,TEXT));
+                TextView timing=text(item.optString("timing"),13,MUTED); timing.setPadding(0,dp(8),0,dp(4)); recordRows.addView(timing);
+                Button details=command("详细数据",()->showRecord(item)); recordRows.addView(details,new LinearLayout.LayoutParams(-1,dp(48)));
                 View divider=new View(this); divider.setBackgroundColor(SURFACE); recordRows.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
             }
         });
@@ -208,7 +239,9 @@ public final class MainActivity extends Activity implements ExperimentController
     public int rotation() { return displayRotation; }
     @Override public void update(ExperimentController.Snapshot snapshot) {
         runOnUiThread(()->{
-            if(isFinishing()) return; latest=snapshot;
+            if(isFinishing()) return;
+            boolean completed=latest!=null&&!latest.idle()&&snapshot.idle(); latest=snapshot;
+            if(completed&&recordsVisible) refreshHistory();
             status.setText(snapshot.detail()); tracking.setText(snapshot.tracking()); mapSummary.setText("关键帧 "+snapshot.keyframes()+"   三维点 "+snapshot.points());
             performanceHud.setText(snapshot.performance()); computeHud.setText(snapshot.computation()); geometryHud.setText(snapshot.geometry());
             cameraOff.setVisibility(snapshot.cameraPaused()?View.VISIBLE:View.GONE);
@@ -222,10 +255,8 @@ public final class MainActivity extends Activity implements ExperimentController
             }
             progress.setProgress((int)(snapshot.progress()*1000));
             mapButton.setText(snapshot.mapping()?"完成建图":"开始建图"); mapButton.setEnabled((snapshot.idle()&&snapshot.ready())||snapshot.mapping());
-            experimentButton.setEnabled(snapshot.idle()&&snapshot.ready()&&(!snapshot.referenceAvailable()||snapshot.remainingGapMs()==0));
-            if(!snapshot.referenceAvailable()) experimentButton.setText("建立基准 · 3 秒");
-            else if(snapshot.remainingGapMs()>0) { experimentButton.setEnabled(false); experimentButton.setText("等待 "+((snapshot.remainingGapMs()+999)/1000)+" 秒"); }
-            else experimentButton.setText("开始下一轮 · 3 秒");
+            experimentButton.setEnabled(snapshot.idle()&&snapshot.ready()&&snapshot.canReference()&&!snapshot.cameraPaused());
+            experimentButton.setText("单次定位");
             stopButton.setEnabled(!snapshot.idle()&&!snapshot.state().equals("LOADING")&&!snapshot.state().equals("EXPORTING"));
             localMode.setEnabled(snapshot.idle()); cloudMode.setEnabled(snapshot.idle()&&snapshot.cloudConfigured());
             String firstLine=snapshot.metrics().split("\n",2)[0]; result.setText(firstLine);
