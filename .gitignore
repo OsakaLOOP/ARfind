@@ -1,0 +1,16 @@
+.gradle/
+.tooling/
+.download/
+.downloads/*
+!.downloads/.gitkeep
+**/build/
+local.properties
+secrets.properties
+*.jks
+*.keystore
+app/src/main/assets/models/*.onnx
+artifacts/*.apk
+artifacts/*.zip
+research/cache/
+.idea/
+*.iml

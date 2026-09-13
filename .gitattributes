@@ -1,0 +1,7 @@
+* text=auto
+*.java text eol=lf
+*.md text eol=lf
+*.gradle text eol=lf
+*.ps1 text eol=lf
+*.bat text eol=crlf
+app/src/main/assets/licenses/* -whitespace
