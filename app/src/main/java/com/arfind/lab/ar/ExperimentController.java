@@ -54,6 +54,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private Frame latestFrame;
     private Transform lastMapPose;
     private String trialId;
+    private Transform previousArPose;
+    private String previousArTrialId="", previousArSessionId="";
     private JSONObject trial;
     private final List<Anchor> keyframeAnchors=new ArrayList<>();
     private boolean cameraPaused,finalGeometryFrozen;
@@ -85,7 +87,11 @@ public final class ExperimentController implements CameraRenderer.Listener {
             }
         }
     }
-    public void attachSession(Session newSession) { session=newSession; sessionId=UUID.randomUUID().toString(); latestFrame=null; tracking="等待跟踪"; }
+    public void attachSession(Session newSession) {
+        session=newSession; sessionId=UUID.randomUUID().toString();
+        previousArPose=null; previousArTrialId=""; previousArSessionId="";
+        latestFrame=null; tracking="等待跟踪";
+    }
     public Session session() { return session; }
     public boolean cameraActive() { return !cameraPaused; }
     public int rotation() { return ui.rotation(); }
@@ -250,11 +256,13 @@ public final class ExperimentController implements CameraRenderer.Listener {
             computeStarted=SystemClock.elapsedRealtime(); resetProgress("单帧定位");
             trial.put("status","processing"); persistCheckpoint();
             JSONObject record=trial,previous=reference; String id=trialId; MapData savedMap=map;
-            worker.execute(()->processSingle(savedMap,observation,cloudPose,previous,id,record));
+            Transform arBaseline=previousArPose; String arTrial=previousArTrialId, arSession=previousArSessionId;
+            worker.execute(()->processSingle(savedMap,observation,cloudPose,previous,id,record,arBaseline,arTrial,arSession));
         } catch(NotYetAvailableException e) { unavailableImages++; }
         catch(Exception e) { android.util.Log.e("ARfind","单帧采集失败",e); abort("capture_error: "+error(e)); }
     }
-    private void processSingle(MapData savedMap,Observation observation,Transform cloudPose,JSONObject previous,String id,JSONObject record) {
+    private void processSingle(MapData savedMap,Observation observation,Transform cloudPose,JSONObject previous,String id,JSONObject record,
+                               Transform arBaseline,String arTrial,String arSession) {
         long start=SystemClock.elapsedRealtime();
         try {
             Geometry.Solution solution=cloudPose==null?localizer.locate(savedMap,observation,cancelled::get,this::onProgress):null;
@@ -268,12 +276,15 @@ public final class ExperimentController implements CameraRenderer.Listener {
                 if(solution!=null) record.put("geometry",solutionMetrics(solution));
                 RoundRecord.compare(record,previous);
             }
+            RoundRecord.compareArcore(record,observation.worldFromCamera,arBaseline,arTrial,arSession,sessionId);
+            previousArPose=observation.worldFromCamera; previousArTrialId=id; previousArSessionId=sessionId;
             onProgress(new ComputeProgress("图像保存",0,1,0,-1,-1,-1,-1,Double.NaN,Double.NaN));
             store.saveImage(store.trialDirectory(id),"observation",observation);
         } catch(Exception e) {
             android.util.Log.e("ARfind","单帧实验失败",e);
             try { record.put("status","processing_error").put("error",error(e)).put("exception_stack",android.util.Log.getStackTraceString(e)); }
             catch(JSONException ignored) {}
+            previousArPose=observation.worldFromCamera; previousArTrialId=id; previousArSessionId=sessionId;
         }
         finishRecord(id,record);
     }

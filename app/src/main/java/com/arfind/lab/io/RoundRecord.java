@@ -19,6 +19,21 @@ public final class RoundRecord {
         current.put("comparison_status","compared").put("previous_from_current",ExperimentStore.pose(delta))
             .put("displacement_m",a.distance(b)).put("rotation_deg",a.rotationDegrees(b));
     }
+    public static void compareArcore(JSONObject current,Transform currentPose,Transform previousPose,String previousTrial,
+                                     String previousSession,String currentSession) throws JSONException {
+        if(previousPose==null||previousTrial==null||previousTrial.isEmpty()||!currentSession.equals(previousSession)) {
+            current.put("arcore_comparison_status",previousPose==null?"first_arcore_round":"different_session"); return;
+        }
+        Transform delta=previousPose.inverse().times(currentPose);
+        current.put("arcore_comparison_status","compared").put("arcore_previous_trial_id",previousTrial)
+            .put("arcore_relative",ExperimentStore.pose(delta)).put("arcore_displacement_m",previousPose.distance(currentPose))
+            .put("arcore_rotation_deg",previousPose.rotationDegrees(currentPose));
+        if(current.has("previous_from_current")) {
+            Transform light=ExperimentStore.readPose(current.getJSONObject("previous_from_current"));
+            current.put("lightglue_arcore_translation_difference_m",light.distance(delta))
+                .put("lightglue_arcore_rotation_difference_deg",light.rotationDegrees(delta));
+        }
+    }
     public static String status(JSONObject r) {
         return switch(r.optString("status")) {
             case "localized" -> "定位成功";
@@ -54,6 +69,9 @@ public final class RoundRecord {
             JSONArray t=delta.optJSONArray("translation_m");
             if(t!=null) movement+=String.format(Locale.CHINA,"\nΔX %+.2f   ΔY %+.2f   ΔZ %+.2f cm",100*t.optDouble(0),100*t.optDouble(1),100*t.optDouble(2));
         }
+        if(r.has("arcore_displacement_m")) movement+=String.format(Locale.CHINA,"\nARCore 相对 %.2f cm · %.2f° · 差异 %.2f cm / %.2f°",
+            r.optDouble("arcore_displacement_m")*100,r.optDouble("arcore_rotation_deg"),r.optDouble("lightglue_arcore_translation_difference_m")*100,r.optDouble("lightglue_arcore_rotation_difference_deg"));
+        else if("different_session".equals(r.optString("arcore_comparison_status"))) movement+="\nARCore 相对：跨 Session，不比较";
         JSONObject g=r.optJSONObject("geometry"); if(g==null) g=r.optJSONObject("result");
         String quality="几何数据 --";
         if(g!=null&&g.has("inliers")) quality=String.format(Locale.CHINA,"内点 %d/%d · %.1f%%\n重投影 %.2f px · 覆盖 %.1f%%",g.optInt("inliers"),g.optInt("correspondences_3d_2d",g.optInt("matches")),100*g.optDouble("inlier_ratio",0),g.optDouble("reprojection_rms_px"),100*g.optDouble("coverage",g.optDouble("inlier_coverage",0)));
