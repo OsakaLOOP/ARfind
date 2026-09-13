@@ -7,3 +7,5 @@
 - 所有实验输出采用米、弧度内部计算；UI 显示厘米、度。位姿记作 `T_A_B`，矩阵列优先。
 - 独立参考位置由用户在应用外对照；应用记录位姿、质量和时间，不输入参考位置参与解算。
 - 用户实际下载目录为 `.download`；准备脚本同时识别 `.download` 与 `.downloads`。
+- 项目内 ADB 入口为 `.tooling/android-sdk/platform-tools/adb.exe`，系统 PATH 中没有 adb。`scripts/sync-adb-experiments.ps1` 同步实验快照，`scripts/audit-arcore.py` 分析位姿与双视图几何。
+- ARCore 同一 Session 的世界坐标可能逐帧更新。周期内对比读取前次成功相机锚点在当前帧的位姿，原始世界位姿差作为诊断数据保留。调查见 `docs/arcore-investigation-20260913.md`。

@@ -19,3 +19,11 @@ Galaxy S25 Edge 上的实际帧率、推理耗时、网络解析时长及厘米�
 参考坐标改为固定 `T_M_W`，每帧计算 `T_M_C = T_M_W * T_W_C`。新增两项回归测试，连同原有四项均通过；lint 与 APK 编译通过。旋转只调整原有容器尺寸，保持相机 Surface、GL 线程及 Session。
 
 现行单帧协议同时保存同一 Session 内 ARCore 相邻轮次相对位姿，并计算 LightGlue 与 ARCore 的平移、旋转差异。Session 切换后 ARCore 链清空，记录状态为 `different_session`。
+
+## ARCore 对比与实时状态验证
+
+2026-09-13：收集 36 条试次，其中 17 条含 ARCore 比较；同步脚本分别验证相对路径、绝对路径和自动分析。离线重算与双视图几何结果见 [调查报告](arcore-investigation-20260913.md)。
+
+`testDebugUnitTest assembleDebug lintDebug` 通过，20 项单元测试无失败。新增覆盖相机三轴有符号旋转、组合旋转、Euler 奇异点、失败基准拒绝、跨会话隔离、锚点世界坐标更新和暂停锚点状态。更新后的 APK 已通过 ADB 安装至 SM-S9370。
+
+HUD 增加跟踪状态与失败原因、帧率、实时点云数量、参考锚点状态与位姿更新量、跟踪丢失和暂停计数。安装后的手机处于锁屏状态，横竖屏可见布局及绕行实测待解锁后验证。

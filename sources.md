@@ -37,6 +37,9 @@
 25. [OpenCV Maven 索引](https://repo.maven.apache.org/maven2/org/opencv/opencv/maven-metadata.xml)：固定 4.12.0。
 26. [SuperPoint 许可](https://github.com/magicleap/SuperPointPretrainedNetwork/blob/master/LICENSE)：非商业内部研究、所有权、允许用途、分发限制、免责声明。
 27. [真实图像测试素材](https://github.com/fabio-sim/LightGlue-ONNX/blob/v0.1.0/assets/sacre_coeur1.jpg)：模型输入与同图匹配检查。
+28. [ARCore Pose](https://developers.google.cn/ar/reference/java/com/google/ar/core/Pose?hl=en)：World Coordinate Space 明确说明世界坐标会随环境理解调整，跨帧参考应采用 Anchor；用于本次 ARCore 对比修复。
+29. [ARCore 锚点指南](https://developers.google.cn/ar/develop/anchors?hl=en)：锚点更新、复用、有效距离与释放。
+30. [ARCore Camera](https://developers.google.com/ar/reference/java/com/google/ar/core/Camera)：getPose 的物理相机轴与图像曝光时刻；getDisplayOrientedPose 的屏幕旋转区别。已读取本地缓存。
 
 ## 已读取子文档索引
 
@@ -47,3 +50,6 @@
 - Use the ARCore API on Google Cloud：Create a new Google Cloud project or use an existing project；Enable the ARCore API；Set up an authorization method；Keyless（Create a service account and signing key、Create tokens on your server、Create tokens on your development machine、Sign the token、Pass the token in the ARCore session）；API Key；What's next。
 - Use Depth in your Android app：Prerequisites；Restrict access to Depth-supported devices；Enable Depth；Acquire depth images；Understand depth values；Use depth in shaders；Parse depth information for the current frame；Occlude virtual objects；Extract distance from a depth image；Converting coordinates between camera images and depth images；Depth hit-test；What’s next。
 - LightGlue：Installation and demo；Advanced configuration（n_layers、flash、mp、depth_confidence、width_confidence、filter_threshold）；Benchmark（Performance tip）；Training and evaluation；Other links；BibTeX citation；License。
+- Pose：World Coordinate Space；Fields（IDENTITY）；Public Constructors（Pose）；Public Methods（compose、extractRotation、extractTranslation、getRotationQuaternion、getTransformedAxis、getTranslation、getXAxis、getYAxis、getZAxis、inverse、makeInterpolated、makeRotation、makeTranslation、qw、qx、qy、qz、rotateVector、toMatrix、toString、transformPoint、tx、ty、tz）；Inherited Methods。
+- Working with Anchors：Why use anchors?；How anchors work；Use anchors in your scene（Pick an anchor context、Anchor one or more objects）；Anchor guidelines（Reuse anchors when possible、Keep objects close to anchors、Detach unused anchors）；Types of anchors。
+- Camera：Public Methods（equals、getDisplayOrientedPose、getImageIntrinsics、getPose、getProjectionMatrix、getTextureIntrinsics、getTrackingFailureReason、getTrackingState、getViewMatrix、hashCode）；Inherited Methods。

@@ -14,6 +14,7 @@
 - [验证记录](docs/validation.md)：自动验证、编译结果和真机待测项目。
 - [来源索引](sources.md)：官方接口、模型来源及其相关子文档。
 - [项目记忆](memory.md)：代码入口与工程约定。
+- [ARCore 实测调查](docs/arcore-investigation-20260913.md)：异常轮次、图像证据、比较基准与锚点修复。
 
 ## 开发环境
 
