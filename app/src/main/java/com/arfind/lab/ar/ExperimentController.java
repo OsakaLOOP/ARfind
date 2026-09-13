@@ -57,6 +57,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private final List<TimedPose> cloudPoses=new ArrayList<>();
     private final List<Anchor> keyframeAnchors=new ArrayList<>();
     private Transform lastReferencePose;
+    private Transform referenceStartWorldPose;
     public ExperimentController(Context context,Ui ui) {
         this.context=context.getApplicationContext(); this.ui=ui;
         bootCount=Settings.Global.getInt(context.getContentResolver(),Settings.Global.BOOT_COUNT,-1);
@@ -119,9 +120,20 @@ public final class ExperimentController implements CameraRenderer.Listener {
     }
     public void startReference() {
         if(!requireIdleTracking()) return;
-        if(map==null||origin==null||!originSession.equals(sessionId)||origin.getTrackingState()!=TrackingState.TRACKING) { ui.message("参考测量需要建图所在的有效会话"); return; }
-        if(points<24&&map.cloudAnchorId.isEmpty()) { ui.message("地图有效三维点不足，请重新建图"); return; }
-        beginWindow(State.REFERENCE);
+        if(map==null||points<24) { ui.message("地图有效三维点不足，请先完成建图"); return; }
+        if(origin!=null&&originSession.equals(sessionId)&&origin.getTrackingState()==TrackingState.TRACKING) {
+            referenceStartWorldPose=FrameCapture.pose(latestFrame.getCamera().getPose()); beginWindow(State.REFERENCE); return;
+        }
+        try {
+            Observation observation=FrameCapture.copy(latestFrame); state=State.PROCESSING; detail="正在用已加载地图恢复参考位置"; workerBusy=true;
+            worker.execute(()->{
+                try {
+                    Geometry.Solution solution=localizer.locate(map,observation,()->false);
+                    post(()->{ workerBusy=false; if(solution==null) { state=State.IDLE; detail="参考位置恢复失败，请移动相机并保持纹理可见"; return; }
+                        referenceStartWorldPose=observation.worldFromCamera; lastReferencePose=solution.mapFromCamera; beginWindow(State.REFERENCE); });
+                } catch(Exception e) { post(()->{ workerBusy=false; state=State.IDLE; detail="参考位置恢复失败："+error(e); }); }
+            });
+        } catch(Exception e) { failure(e); }
     }
     public void startRecall() {
         if(!requireIdleTracking()) return;
@@ -239,8 +251,10 @@ public final class ExperimentController implements CameraRenderer.Listener {
             if(now-windowStartNs>=ExperimentPolicy.WINDOW_NS) return;
             Transform worldFromCamera=FrameCapture.pose(frame.getCamera().getPose());
             JSONObject row=new JSONObject().put("camera_timestamp_ns",frame.getTimestamp()).put("elapsed_ns",now).put("world_from_camera",ExperimentStore.pose(worldFromCamera));
-            if(state==State.REFERENCE&&origin!=null&&origin.getTrackingState()==TrackingState.TRACKING) {
-                lastReferencePose=FrameCapture.pose(origin.getPose()).inverse().times(worldFromCamera);
+            if(state==State.REFERENCE&&referenceStartWorldPose!=null) {
+                Transform base=lastReferencePose;
+                if(origin!=null&&originSession.equals(sessionId)&&origin.getTrackingState()==TrackingState.TRACKING) base=FrameCapture.pose(origin.getPose()).inverse();
+                lastReferencePose=base.times(referenceStartWorldPose.inverse()).times(worldFromCamera);
                 row.put("map_from_camera",ExperimentStore.pose(lastReferencePose));
             } else if(state==State.RECALL&&cloudMode&&resolved!=null&&resolved.getTrackingState()==TrackingState.TRACKING) {
                 Transform pose=FrameCapture.pose(resolved.getPose()).inverse().times(worldFromCamera);
@@ -420,7 +434,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
         float progress=(state==State.REFERENCE||state==State.RECALL)&&windowStartNs!=0?Math.min(1,(float)(now-windowStartNs)/ExperimentPolicy.WINDOW_NS):0;
         String info=String.format(Locale.CHINA,"%s · %.1f fps · AR 点云 %d",tracking,fps,pointCloudCount);
         ui.update(new Snapshot(state.name(),detail,metrics,info,keyframes,points,ready,state==State.IDLE,state==State.MAPPING,reference!=null,BuildConfig.CLOUD_CONFIGURED,
-            Math.max(0,60_001-gapMs()),progress,origin!=null&&originSession.equals(sessionId),origin!=null&&BuildConfig.CLOUD_CONFIGURED));
+            Math.max(0,60_001-gapMs()),progress,map!=null&&points>=24&&state==State.IDLE,map!=null&&origin!=null&&originSession.equals(sessionId)&&BuildConfig.CLOUD_CONFIGURED));
     }
     @Override public void failure(Exception e) { detail=error(e); }
     private void post(Runnable callback) { if(!closed) callbacks.add(callback); }

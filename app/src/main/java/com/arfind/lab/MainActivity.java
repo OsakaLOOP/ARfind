@@ -78,6 +78,7 @@ public final class MainActivity extends Activity implements ExperimentController
         status=text("正在加载模型与地图",14,TEXT); status.setPadding(0,dp(7),0,dp(4)); controls.addView(status);
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal); progress.setMax(1000); controls.addView(progress,new LinearLayout.LayoutParams(-1,dp(5)));
         LinearLayout mapping=row(); mapButton=command("开始建图",()->{
+            if(latest!=null&&latest.mapping()) { cameraView.queueEvent(controller::stopMap); return; }
             if(latest!=null&&latest.keyframes()>0) new AlertDialog.Builder(this).setTitle("建立新地图").setMessage("当前地图与参考将切换到新实验，已保存记录保留。").setNegativeButton("取消",null).setPositiveButton("开始",(d,w)->cameraView.queueEvent(controller::startMap)).show();
             else cameraView.queueEvent(controller::startMap);
         });
@@ -179,7 +180,7 @@ public final class MainActivity extends Activity implements ExperimentController
             if(isFinishing()) return; latest=snapshot;
             status.setText(snapshot.detail()); tracking.setText(snapshot.tracking()); mapSummary.setText("关键帧 "+snapshot.keyframes()+"   三维点 "+snapshot.points());
             progress.setProgress((int)(snapshot.progress()*1000));
-            mapButton.setEnabled(snapshot.idle()&&snapshot.ready()); referenceButton.setEnabled(snapshot.idle()&&snapshot.ready()&&snapshot.canReference());
+            mapButton.setText(snapshot.mapping()?"完成建图":"开始建图"); mapButton.setEnabled((snapshot.idle()&&snapshot.ready())||snapshot.mapping()); referenceButton.setEnabled(snapshot.idle()&&snapshot.ready()&&snapshot.canReference());
             recallButton.setEnabled(snapshot.idle()&&snapshot.ready()&&snapshot.referenceAvailable()&&snapshot.remainingGapMs()==0);
             recallButton.setText(snapshot.referenceAvailable()&&snapshot.remainingGapMs()>0?"等待 "+((snapshot.remainingGapMs()+999)/1000)+" 秒":"召回 · 3 秒");
             stopButton.setEnabled(!snapshot.idle()&&!snapshot.state().equals("LOADING")&&!snapshot.state().equals("EXPORTING"));
