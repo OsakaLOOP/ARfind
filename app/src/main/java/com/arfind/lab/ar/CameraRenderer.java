@@ -37,7 +37,10 @@ public final class CameraRenderer implements GLSurfaceView.Renderer {
         if(linked[0]==0) throw new IllegalStateException(GLES30.glGetProgramInfoLog(program));
         boundSession=null;
     }
-    public void onSurfaceChanged(GL10 gl,int width,int height) { this.width=width; this.height=height; GLES30.glViewport(0,0,width,height); }
+    public void onSurfaceChanged(GL10 gl,int width,int height) {
+        this.width=width; this.height=height; boundSession=null;
+        GLES30.glViewport(0,0,width,height);
+    }
     public void onDrawFrame(GL10 gl) {
         GLES30.glClearColor(0.04f,0.05f,0.05f,1); GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT|GLES30.GL_DEPTH_BUFFER_BIT);
         try {

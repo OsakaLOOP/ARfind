@@ -7,6 +7,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.Insets;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
@@ -23,9 +24,15 @@ public final class MainActivity extends Activity implements ExperimentController
     private static final int BACKGROUND=0xff151719,SURFACE=0xff222629,TEXT=0xfff3f5f6,MUTED=0xffb4bfc5,ACCENT=0xff58dec0;
     private GLSurfaceView cameraView;
     private ExperimentController controller;
-    private LinearLayout root,controls,recordRows;
-    private FrameLayout body;
-    private ScrollView records;
+    private LinearLayout root,controls,recordRows,experiment;
+    private FrameLayout body,preview;
+    private ScrollView records,controlScroll;
+    private DisplayManager displayManager;
+    private final DisplayManager.DisplayListener displayListener=new DisplayManager.DisplayListener() {
+        public void onDisplayAdded(int displayId) {}
+        public void onDisplayRemoved(int displayId) {}
+        public void onDisplayChanged(int displayId) { updateRotation(); }
+    };
     private TextView status,tracking,mapSummary,result,recordStatus;
     private ProgressBar progress;
     private Button mapButton,referenceButton,recallButton,experimentTab,recordTab;
@@ -37,13 +44,13 @@ public final class MainActivity extends Activity implements ExperimentController
     @Override public void onCreate(Bundle state) {
         super.onCreate(state); getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setDecorFitsSystemWindows(false);
+        displayManager=getSystemService(DisplayManager.class);
         controller=new ExperimentController(this,this);
         cameraView=new GLSurfaceView(this); cameraView.setEGLContextClientVersion(3); cameraView.setPreserveEGLContextOnPause(true);
         cameraView.setRenderer(new CameraRenderer(controller)); cameraView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
         buildLayout();
     }
     private void buildLayout() {
-        if(cameraView.getParent()!=null) ((android.view.ViewGroup)cameraView.getParent()).removeView(cameraView);
         root=new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(BACKGROUND);
         root.setOnApplyWindowInsetsListener((view,insets)->{
             Insets safe=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
@@ -57,14 +64,14 @@ public final class MainActivity extends Activity implements ExperimentController
         root.addView(header);
         body=new FrameLayout(this); root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
         boolean landscape=getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;
-        LinearLayout experiment=new LinearLayout(this); experiment.setOrientation(landscape?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL); body.addView(experiment,new FrameLayout.LayoutParams(-1,-1));
-        FrameLayout preview=new FrameLayout(this); preview.setBackgroundColor(Color.BLACK); preview.addView(cameraView,new FrameLayout.LayoutParams(-1,-1));
+        experiment=new LinearLayout(this); experiment.setOrientation(landscape?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL); body.addView(experiment,new FrameLayout.LayoutParams(-1,-1));
+        preview=new FrameLayout(this); preview.setBackgroundColor(Color.BLACK); preview.addView(cameraView,new FrameLayout.LayoutParams(-1,-1));
         experiment.addView(preview,landscape?new LinearLayout.LayoutParams(0,-1,1):new LinearLayout.LayoutParams(-1,0,1));
         tracking=text("等待相机",12,TEXT); tracking.setPadding(dp(12),dp(8),dp(12),dp(8)); tracking.setBackgroundColor(0xcc151719);
         FrameLayout.LayoutParams trackingParams=new FrameLayout.LayoutParams(-1,-2,Gravity.TOP); preview.addView(tracking,trackingParams);
         TextView cameraLabel=text("CAMERA  /  ARCORE",11,Color.WHITE); cameraLabel.setPadding(dp(12),dp(6),dp(12),dp(6)); cameraLabel.setBackgroundColor(0x99151719);
         preview.addView(cameraLabel,new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.START));
-        ScrollView controlScroll=new ScrollView(this); controlScroll.setFillViewport(false); controlScroll.setBackgroundColor(BACKGROUND);
+        controlScroll=new ScrollView(this); controlScroll.setFillViewport(false); controlScroll.setBackgroundColor(BACKGROUND);
         int screenHeight=(int)(getResources().getDisplayMetrics().heightPixels/getResources().getDisplayMetrics().density);
         experiment.addView(controlScroll,landscape?new LinearLayout.LayoutParams(dp(320),-1):new LinearLayout.LayoutParams(-1,dp(Math.min(310,Math.max(245,screenHeight*2/5)))));
         controls=new LinearLayout(this); controls.setOrientation(LinearLayout.VERTICAL); controls.setPadding(dp(16),dp(10),dp(16),dp(12)); controlScroll.addView(controls);
@@ -138,6 +145,7 @@ public final class MainActivity extends Activity implements ExperimentController
     }
     @Override protected void onResume() {
         super.onResume(); resumed=true; updateRotation();
+        displayManager.registerDisplayListener(displayListener,new android.os.Handler(getMainLooper()));
         if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED) { requestPermissions(new String[]{Manifest.permission.CAMERA},CAMERA_REQUEST); return; }
         startCamera();
     }
@@ -157,7 +165,7 @@ public final class MainActivity extends Activity implements ExperimentController
             session.configure(config); return session;
         } catch(Exception e) { session.close(); throw e; }
     }
-    @Override protected void onPause() { resumed=false; cameraView.onPause(); controller.pause(); super.onPause(); }
+    @Override protected void onPause() { resumed=false; displayManager.unregisterDisplayListener(displayListener); cameraView.onPause(); controller.pause(); super.onPause(); }
     @Override protected void onDestroy() { controller.close(); super.onDestroy(); }
     @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] results) {
         super.onRequestPermissionsResult(requestCode,permissions,results);
@@ -172,7 +180,17 @@ public final class MainActivity extends Activity implements ExperimentController
             catch(IOException e) { message("导出文件创建失败："+e.getMessage()); }
         }
     }
-    @Override public void onConfigurationChanged(android.content.res.Configuration configuration) { super.onConfigurationChanged(configuration); buildLayout(); }
+    @Override public void onConfigurationChanged(android.content.res.Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        // 只调整现有容器尺寸，保持 Surface 的父节点、GL 线程和 Session 连续。
+        updateRotation();
+        boolean landscape=configuration.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        experiment.setOrientation(landscape?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
+        preview.setLayoutParams(landscape?new LinearLayout.LayoutParams(0,-1,1):new LinearLayout.LayoutParams(-1,0,1));
+        int height=configuration.screenHeightDp;
+        controlScroll.setLayoutParams(landscape?new LinearLayout.LayoutParams(dp(320),-1):new LinearLayout.LayoutParams(-1,dp(Math.min(310,Math.max(245,height*2/5)))));
+        root.requestApplyInsets();
+    }
     private void updateRotation() { displayRotation=getDisplay()==null?0:getDisplay().getRotation(); }
     public int rotation() { return displayRotation; }
     @Override public void update(ExperimentController.Snapshot snapshot) {
