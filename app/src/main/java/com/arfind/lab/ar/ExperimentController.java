@@ -54,8 +54,15 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private Frame latestFrame;
     private Transform lastMapPose;
     private String trialId;
-    private Transform previousArPose;
-    private String previousArTrialId="", previousArSessionId="";
+    private Anchor comparisonAnchor,pendingComparisonAnchor;
+    private String comparisonAnchorTrial="";
+    private int nonTrackingFramesSinceBaseline,pauseCountSinceBaseline;
+    private int baselineNonTrackingFrames,baselinePauseCount;
+    private long lastTrackingTimestamp,maxFrameGapNs;
+    private final Set<String> trackingFailuresSinceBaseline=new LinkedHashSet<>();
+    private String arAnchorTracking="无参考";
+    private double arAnchorUpdateMeters=Double.NaN,arAnchorUpdateDegrees=Double.NaN;
+    private long lastPointCloudSampleNs;
     private JSONObject trial;
     private final List<Anchor> keyframeAnchors=new ArrayList<>();
     private boolean cameraPaused,finalGeometryFrozen;
@@ -89,7 +96,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     }
     public void attachSession(Session newSession) {
         session=newSession; sessionId=UUID.randomUUID().toString();
-        previousArPose=null; previousArTrialId=""; previousArSessionId="";
+        detachComparisonAnchors(); resetTrackingDiagnostics();
         latestFrame=null; tracking="等待跟踪";
     }
     public Session session() { return session; }
@@ -137,7 +144,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     public void startMap() {
         if(!requireIdleTracking()) return;
         performance.begin("mapping"); resetProgress("等待关键帧");
-        detachOrigin(); reference=null; nextRoundIndex=1; map=new MapData(); map.sessionId=sessionId; map.createdWallMs=System.currentTimeMillis();
+        detachOrigin(); detachComparisonAnchors(); resetTrackingDiagnostics(); reference=null; nextRoundIndex=1; map=new MapData(); map.sessionId=sessionId; map.createdWallMs=System.currentTimeMillis();
         origin=session.createAnchor(latestFrame.getCamera().getPose()); originSession=sessionId;
         keyframes=0; points=0; lastMapPose=null; lastMapSampleNs=0; finishMap=false; cancelled.set(false);
         operationStartNs=SystemClock.elapsedRealtimeNanos(); state=State.MAPPING; detail="建图采集中"; metrics="";
@@ -208,9 +215,27 @@ public final class ExperimentController implements CameraRenderer.Listener {
         if(lastFrameNs!=0&&timestamp>lastFrameNs) fps=0.9*fps+0.1*1e9/(timestamp-lastFrameNs);
         lastFrameNs=timestamp;
         Camera camera=frame.getCamera(); tracking=camera.getTrackingState().name();
+        if(lastTrackingTimestamp!=0&&timestamp>lastTrackingTimestamp) maxFrameGapNs=Math.max(maxFrameGapNs,timestamp-lastTrackingTimestamp);
+        lastTrackingTimestamp=timestamp;
+        arAnchorTracking=comparisonAnchor==null?"无参考":comparisonAnchor.getTrackingState().name();
+        arAnchorUpdateMeters=Double.NaN; arAnchorUpdateDegrees=Double.NaN;
+        if(comparisonAnchor!=null&&comparisonAnchor.getTrackingState()==TrackingState.TRACKING&&reference!=null) {
+            try {
+                Transform before=ExperimentStore.readPose(reference.getJSONObject("world_from_camera"));
+                Transform updated=FrameCapture.pose(comparisonAnchor.getPose());
+                arAnchorUpdateMeters=before.distance(updated); arAnchorUpdateDegrees=before.rotationDegrees(updated);
+            } catch(JSONException ignored) {}
+        }
         if(camera.getTrackingState()!=TrackingState.TRACKING) {
+            pointCloudCount=0;
+            nonTrackingFramesSinceBaseline++;
+            trackingFailuresSinceBaseline.add(camera.getTrackingFailureReason().name());
             tracking+=" · "+camera.getTrackingFailureReason().name();
             return;
+        }
+        if(timestamp-lastPointCloudSampleNs>=200_000_000L) {
+            lastPointCloudSampleNs=timestamp;
+            try(PointCloud cloud=frame.acquirePointCloud()) { pointCloudCount=cloud.getPoints().remaining()/4; }
         }
         if(state==State.MAPPING) captureMap(frame);
         else if(state==State.CAPTURING) captureSingle(frame);
@@ -222,7 +247,6 @@ public final class ExperimentController implements CameraRenderer.Listener {
         if(lastMapPose!=null&&pose.distance(lastMapPose)<0.08&&pose.rotationDegrees(lastMapPose)<12) return;
         try {
             Observation observation=FrameCapture.copy(frame); lastMapSampleNs=now;
-            try(PointCloud cloud=frame.acquirePointCloud()) { pointCloudCount=cloud.getPoints().remaining()/4; }
             Anchor keyframeAnchor=session.createAnchor(frame.getCamera().getPose());
             workerBusy=true; MapData building=map;
             worker.execute(()->{
@@ -250,19 +274,28 @@ public final class ExperimentController implements CameraRenderer.Listener {
                 .put("image","observation.jpg").put("image_width",observation.width).put("image_height",observation.height)
                 .put("intrinsics",new JSONArray(new double[]{observation.fx,observation.fy,observation.cx,observation.cy}))
                 .put("world_from_camera",ExperimentStore.pose(observation.worldFromCamera));
+            trial.put("arcore_tracking_diagnostics",new JSONObject().put("non_tracking_frames_since_baseline",nonTrackingFramesSinceBaseline-baselineNonTrackingFrames)
+                .put("pause_count_since_baseline",pauseCountSinceBaseline-baselinePauseCount).put("max_frame_gap_ms",maxFrameGapNs/1e6)
+                .put("non_tracking_frames_total",nonTrackingFramesSinceBaseline).put("pause_count_total",pauseCountSinceBaseline)
+                .put("failure_reasons_since_map_or_session",new JSONArray(trackingFailuresSinceBaseline)));
+            if(comparisonAnchor!=null&&reference!=null&&comparisonAnchorTrial.equals(reference.optString("trial_id"))) {
+                trial.put("arcore_baseline_anchor_tracking",comparisonAnchor.getTrackingState().name());
+                if(comparisonAnchor.getTrackingState()==TrackingState.TRACKING)
+                    trial.put("arcore_baseline_anchor_world_pose",ExperimentStore.pose(FrameCapture.pose(comparisonAnchor.getPose())));
+            }
+            try { pendingComparisonAnchor=session.createAnchor(frame.getCamera().getPose()); }
+            catch(Exception e) { trial.put("arcore_anchor_creation_error",error(e)); }
             if(reference!=null) trial.put("gap_ms",ExperimentPolicy.gapMs(reference.optLong("end_wall_ms",reference.optLong("created_wall_ms")),
                 reference.optLong("end_elapsed_ms"),reference.optInt("boot_count",-2),wall,elapsed,bootCount));
             cancelResolve(); state=State.PROCESSING; workerBusy=true;
             computeStarted=SystemClock.elapsedRealtime(); resetProgress("单帧定位");
             trial.put("status","processing"); persistCheckpoint();
             JSONObject record=trial,previous=reference; String id=trialId; MapData savedMap=map;
-            Transform arBaseline=previousArPose; String arTrial=previousArTrialId, arSession=previousArSessionId;
-            worker.execute(()->processSingle(savedMap,observation,cloudPose,previous,id,record,arBaseline,arTrial,arSession));
+            worker.execute(()->processSingle(savedMap,observation,cloudPose,previous,id,record));
         } catch(NotYetAvailableException e) { unavailableImages++; }
         catch(Exception e) { android.util.Log.e("ARfind","单帧采集失败",e); abort("capture_error: "+error(e)); }
     }
-    private void processSingle(MapData savedMap,Observation observation,Transform cloudPose,JSONObject previous,String id,JSONObject record,
-                               Transform arBaseline,String arTrial,String arSession) {
+    private void processSingle(MapData savedMap,Observation observation,Transform cloudPose,JSONObject previous,String id,JSONObject record) {
         long start=SystemClock.elapsedRealtime();
         try {
             Geometry.Solution solution=cloudPose==null?localizer.locate(savedMap,observation,cancelled::get,this::onProgress):null;
@@ -276,15 +309,13 @@ public final class ExperimentController implements CameraRenderer.Listener {
                 if(solution!=null) record.put("geometry",solutionMetrics(solution));
                 RoundRecord.compare(record,previous);
             }
-            RoundRecord.compareArcore(record,observation.worldFromCamera,arBaseline,arTrial,arSession,sessionId);
-            previousArPose=observation.worldFromCamera; previousArTrialId=id; previousArSessionId=sessionId;
+            RoundRecord.compareArcore(record,previous);
             onProgress(new ComputeProgress("图像保存",0,1,0,-1,-1,-1,-1,Double.NaN,Double.NaN));
             store.saveImage(store.trialDirectory(id),"observation",observation);
         } catch(Exception e) {
             android.util.Log.e("ARfind","单帧实验失败",e);
             try { record.put("status","processing_error").put("error",error(e)).put("exception_stack",android.util.Log.getStackTraceString(e)); }
             catch(JSONException ignored) {}
-            previousArPose=observation.worldFromCamera; previousArTrialId=id; previousArSessionId=sessionId;
         }
         finishRecord(id,record);
     }
@@ -295,9 +326,22 @@ public final class ExperimentController implements CameraRenderer.Listener {
             // 试次文件保留全部轮次，只有成功结果更新比较基准。
             store.saveTrial(id,record);
             String summary=RoundRecord.summary(record);
-            post(()->{ if("localized".equals(record.optString("status"))) reference=record; workerBusy=false; state=State.IDLE; detail="第 "+record.optInt("round_index")+" 次实验已保存"; metrics=summary; completeProgress(); });
+            post(()->{
+                if("localized".equals(record.optString("status"))) {
+                    reference=record;
+                    if(comparisonAnchor!=null) comparisonAnchor.detach();
+                    comparisonAnchor=pendingComparisonAnchor; pendingComparisonAnchor=null; comparisonAnchorTrial=id;
+                    JSONObject diagnostics=record.optJSONObject("arcore_tracking_diagnostics");
+                    if(diagnostics!=null) {
+                        baselineNonTrackingFrames=diagnostics.optInt("non_tracking_frames_total");
+                        baselinePauseCount=diagnostics.optInt("pause_count_total");
+                    }
+                }
+                detachPendingComparisonAnchor();
+                workerBusy=false; state=State.IDLE; detail="第 "+record.optInt("round_index")+" 次实验已保存"; metrics=summary; completeProgress();
+            });
         } catch(Exception e) {
-            post(()->{ workerBusy=false; state=State.IDLE; detail="实验记录保存失败："+error(e); });
+            post(()->{ detachPendingComparisonAnchor(); workerBusy=false; state=State.IDLE; detail="实验记录保存失败："+error(e); });
         }
     }
     private static JSONObject poseResult(TimedPose p) throws JSONException {
@@ -320,13 +364,14 @@ public final class ExperimentController implements CameraRenderer.Listener {
         } catch(JSONException e) { state=State.IDLE; failure(e); }
     }
     public void pause() {
+        pauseCountSinceBaseline++;
         abort("interrupted_background");
         if(session!=null&&!cameraPaused) session.pause(); latestFrame=null; tracking="相机已暂停";
     }
     public void resume() throws Exception { if(session!=null&&!cameraPaused) session.resume(); }
     public void resetSession() {
         if(state!=State.IDLE) { ui.message("请等待操作结束"); return; }
-        detachOrigin(); cancelResolve(); if(session!=null) { session.pause(); session.close(); session=null; }
+        detachOrigin(); detachComparisonAnchors(); cancelResolve(); if(session!=null) { session.pause(); session.close(); session=null; }
         latestFrame=null; lastFrameNs=0; cameraPaused=false; sessionId=UUID.randomUUID().toString(); detail="会话已关闭";
     }
     public void export(OutputStream output) {
@@ -351,11 +396,20 @@ public final class ExperimentController implements CameraRenderer.Listener {
         abort("interrupted_destroy"); closed=true; state=State.CLOSED; cancelled.set(true);
         performance.close();
         historyWorker.shutdown();
-        detachOrigin(); cancelResolve(); if(hosting!=null) hosting.cancel();
+        detachOrigin(); detachComparisonAnchors(); cancelResolve(); if(hosting!=null) hosting.cancel();
         if(session!=null) { session.close(); session=null; }
         worker.execute(()->{ if(engine!=null) try { engine.close(); } catch(Exception ignored) {} }); worker.shutdown();
     }
     private void detachKeyframeAnchors() { for(Anchor anchor:keyframeAnchors) anchor.detach(); keyframeAnchors.clear(); }
+    private void detachPendingComparisonAnchor() { if(pendingComparisonAnchor!=null) pendingComparisonAnchor.detach(); pendingComparisonAnchor=null; }
+    private void detachComparisonAnchors() {
+        detachPendingComparisonAnchor(); if(comparisonAnchor!=null) comparisonAnchor.detach(); comparisonAnchor=null; comparisonAnchorTrial="";
+    }
+    private void resetTrackingDiagnostics() {
+        nonTrackingFramesSinceBaseline=0; pauseCountSinceBaseline=0; baselineNonTrackingFrames=0; baselinePauseCount=0;
+        maxFrameGapNs=0; lastTrackingTimestamp=0; lastPointCloudSampleNs=0; pointCloudCount=0; trackingFailuresSinceBaseline.clear();
+        arAnchorTracking="无参考"; arAnchorUpdateMeters=Double.NaN; arAnchorUpdateDegrees=Double.NaN;
+    }
     private void detachOrigin() { detachKeyframeAnchors(); if(origin!=null) origin.detach(); origin=null; originSession=""; }
     private void cancelResolve() { if(resolving!=null) resolving.cancel(); resolving=null; if(resolved!=null) resolved.detach(); resolved=null; }
     private void refreshCounts() { keyframes=map==null?0:map.frames.size(); points=map==null?0:map.pointCount(); }
@@ -371,7 +425,12 @@ public final class ExperimentController implements CameraRenderer.Listener {
     }
     private void publish(long now) {
         float progress=phaseTotal>0?(float)phaseCompleted/phaseTotal:0;
-        String info=cameraPaused?"相机已暂停 · 后台计算继续":String.format(Locale.CHINA,"%s · %.1f fps · AR 点云 %d",tracking,fps,pointCloudCount);
+        String info=cameraPaused?"ARCore 已暂停":String.format(Locale.CHINA,"ARCore %s · %.1f fps",tracking,latestFrame==null?0:fps);
+        info+=String.format(Locale.CHINA,"\n点云 %s · 参考 %s",cameraPaused||latestFrame==null?"--":Integer.toString(pointCloudCount),
+            cameraPaused?"暂停":(reference==null?"":("#"+reference.optInt("round_index")+" "))+arAnchorTracking);
+        info+=!cameraPaused&&latestFrame!=null&&Double.isFinite(arAnchorUpdateMeters)
+            ?String.format(Locale.CHINA,"\n参考更新 %.2f cm / %.2f°",arAnchorUpdateMeters*100,arAnchorUpdateDegrees):"\n参考更新 --";
+        info+=String.format(Locale.CHINA,"\n跟踪丢失 %d 帧 · 暂停 %d 次",nonTrackingFramesSinceBaseline-baselineNonTrackingFrames,pauseCountSinceBaseline-baselinePauseCount);
         String computation=phase+(phaseTotal>0?" "+phaseCompleted+"/"+phaseTotal:"")
             +String.format(Locale.CHINA," · %.1f s",(SystemClock.elapsedRealtime()-phaseStarted)/1000.0);
         if(state==State.IDLE) computation=phase;
@@ -385,7 +444,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
         if(session==null) return;
         if(!cameraPaused&&!canPauseCamera()) { ui.message("图像采集完成或地图位姿固定后可暂停相机"); return; }
         try {
-            if(cameraPaused) session.resume(); else session.pause();
+            if(cameraPaused) session.resume(); else { session.pause(); pauseCountSinceBaseline++; }
             cameraPaused=!cameraPaused; latestFrame=null; lastFrameNs=0; fps=0;
             performance.event(cameraPaused?"camera_paused":"camera_resumed",new JSONObject());
             tracking=cameraPaused?"相机已暂停":"等待跟踪";

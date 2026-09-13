@@ -259,7 +259,7 @@ public final class MainActivity extends Activity implements ExperimentController
             experimentButton.setText("单次定位");
             stopButton.setEnabled(!snapshot.idle()&&!snapshot.state().equals("LOADING")&&!snapshot.state().equals("EXPORTING"));
             localMode.setEnabled(snapshot.idle()); cloudMode.setEnabled(snapshot.idle()&&snapshot.cloudConfigured());
-            String firstLine=snapshot.metrics().split("\n",2)[0]; result.setText(firstLine);
+            result.setText(snapshot.metrics());
         });
     }
     public void message(String text) { runOnUiThread(()->{ if(!isFinishing()) Toast.makeText(this,text,Toast.LENGTH_LONG).show(); }); }

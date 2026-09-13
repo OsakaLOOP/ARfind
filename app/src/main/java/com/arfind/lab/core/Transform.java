@@ -49,6 +49,18 @@ public final class Transform {
         Transform delta=inverse().times(b);
         return Math.toDegrees(Math.acos(Math.max(-1,Math.min(1,(delta.m[0]+delta.m[5]+delta.m[10]-1)/2))));
     }
+    /** 相对基准相机固定轴的外禀 XYZ Euler 角，R = Rz(z) Ry(y) Rx(x)。 */
+    public double[] eulerXyzDegrees() {
+        double y=Math.asin(Math.max(-1,Math.min(1,-m[2])));
+        double x,z;
+        if(Math.abs(Math.cos(y))>1e-7) {
+            x=Math.atan2(m[6],m[10]); z=Math.atan2(m[1],m[0]);
+        } else {
+            // 万向节锁时固定 Z 为零，X 表示剩余的组合旋转。
+            x=Math.atan2(-m[9],m[5]); z=0;
+        }
+        return new double[]{Math.toDegrees(x),Math.toDegrees(y),Math.toDegrees(z)};
+    }
     public double[] quaternion() {
         double x,y,z,w,tr=m[0]+m[5]+m[10];
         if(tr>0) { double s=Math.sqrt(tr+1)*2; w=s/4; x=(m[6]-m[9])/s; y=(m[8]-m[2])/s; z=(m[1]-m[4])/s; }
