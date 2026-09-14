@@ -25,7 +25,7 @@ public final class LightGlueEngine implements AutoCloseable {
     private final String extractorPath,matcherPath;
     private final File profileDirectory;
     private FloatBuffer imageBuffer;
-    private final FloatBuffer[] matchBuffers=new FloatBuffer[4];
+    private final ThreadLocal<FloatBuffer[]> matchBuffers=ThreadLocal.withInitial(()->new FloatBuffer[4]);
     private final Backend backend;
     private final int threads;
     private final String qnnSocModel, qnnContextCache;
@@ -148,9 +148,10 @@ public final class LightGlueEngine implements AutoCloseable {
         int width=descriptors?FEATURE_DIM:2;
         int count=KEYPOINT_LIMIT;
         int length=count*width;
-        if(matchBuffers[slot]==null||matchBuffers[slot].capacity()!=length)
-            matchBuffers[slot]=ByteBuffer.allocateDirect(length*Float.BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer();
-        FloatBuffer buffer=matchBuffers[slot]; buffer.clear();
+        FloatBuffer[] buffers=matchBuffers.get();
+        if(buffers[slot]==null||buffers[slot].capacity()!=length)
+            buffers[slot]=ByteBuffer.allocateDirect(length*Float.BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer();
+        FloatBuffer buffer=buffers[slot]; buffer.clear();
         if(descriptors) { for(float[] values:features.descriptors) buffer.put(values); for(int i=features.descriptors.length;i<count;i++) for(int j=0;j<width;j++) buffer.put(0f); }
         else {
             // 关键点先映射到固定输入坐标，再按模型内部的归一化尺度处理；除以最长边的一半是 LightGlue 的约定。

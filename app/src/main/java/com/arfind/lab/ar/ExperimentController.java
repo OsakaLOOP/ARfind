@@ -70,6 +70,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private long lastPointCloudSampleNs;
     private JSONObject trial;
     private final List<Anchor> keyframeAnchors=new ArrayList<>();
+    private final ArrayBlockingQueue<MappingFrame> mappingQueue=new ArrayBlockingQueue<>(8);
+    private record MappingFrame(Observation observation,Transform pose,Anchor anchor) {}
     private boolean cameraPaused,finalGeometryFrozen;
     private String phase="初始化",geometryHud="",workUnit="";
     private int phaseCompleted,phaseTotal;
@@ -82,7 +84,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
             try {
                 if(!OpenCVLoader.initLocal()) throw new IOException("OpenCV 初始化失败");
                 store=new ExperimentStore(context); recoverTrials();
-                MapData loaded=store.loadMap(); JSONObject ref=loaded==null?null:store.latestSuccessfulRound(loaded.id);
+                MapData loaded=store.loadMap(); if(loaded!=null) loaded.precomputeAll();
+                JSONObject ref=loaded==null?null:store.latestSuccessfulRound(loaded.id);
                 JSONObject last=loaded==null?null:store.latestRound(loaded.id);
                 engine=createConfiguredEngine(); localizer=new Localizer(engine);
                 post(()->{ map=loaded; reference=ref; nextRoundIndex=last==null?1:last.optInt("round_index",0)+1; refreshCounts(); ready=true; state=State.IDLE; detail=map==null?"可以开始建图":"地图已加载"; });
@@ -151,6 +154,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
         if(!requireIdleTracking()) return;
         performance.begin("mapping"); resetProgress("等待关键帧");
         detachOrigin(); detachComparisonAnchors(); resetTrackingDiagnostics(); reference=null; nextRoundIndex=1;
+        for(MappingFrame f:mappingQueue) f.anchor.detach();
+        mappingQueue.clear();
         if(localizer!=null) localizer.clearDescriptorCache();
         map=new MapData(); map.sessionId=sessionId; map.createdWallMs=System.currentTimeMillis();
         origin=session.createAnchor(latestFrame.getCamera().getPose()); originSession=sessionId;
@@ -160,8 +165,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
     public void stopMap() {
         if(state!=State.MAPPING) return;
         state=State.FINALIZING; finishMap=true; detail="正在完成地图";
-        finalGeometryFrozen=false; computeStarted=SystemClock.elapsedRealtime(); resetProgress(workerBusy?"等待当前关键帧完成":"准备地图复算");
-        if(!workerBusy) persistMap();
+        finalGeometryFrozen=false; computeStarted=SystemClock.elapsedRealtime(); resetProgress((workerBusy||!mappingQueue.isEmpty())?"等待关键帧解算完成":"准备地图复算");
+        if(!workerBusy&&mappingQueue.isEmpty()) persistMap();
     }
     private void persistMap() {
         workerBusy=true; MapData saved=map;
@@ -251,26 +256,61 @@ public final class ExperimentController implements CameraRenderer.Listener {
         else if(state==State.CAPTURING) captureSingle(frame);
     }
     private void captureMap(Frame frame) {
-        if(workerBusy||finishMap||origin==null||origin.getTrackingState()!=TrackingState.TRACKING) return;
+        if(finishMap||origin==null||origin.getTrackingState()!=TrackingState.TRACKING) return;
         long now=SystemClock.elapsedRealtimeNanos(); if(now-lastMapSampleNs<500_000_000L) return;
         Transform pose=FrameCapture.pose(origin.getPose()).inverse().times(FrameCapture.pose(frame.getCamera().getPose()));
         if(lastMapPose!=null&&pose.distance(lastMapPose)<0.08&&pose.rotationDegrees(lastMapPose)<12) return;
         try {
             Observation observation=FrameCapture.copy(frame); lastMapSampleNs=now;
             Anchor keyframeAnchor=session.createAnchor(frame.getCamera().getPose());
-            workerBusy=true; MapData building=map;
-            worker.execute(()->{
-                try {
-                    localizer.addKeyframe(building,observation,pose,this::onProgress);
-                    store.saveImage(new File(store.root,"maps/"+building.id+"/keyframes"),String.format(Locale.ROOT,"%03d",building.frames.size()-1),observation);
-                    // 每个完成的关键帧写入检查点，进程中断后可恢复已完成地图。
-                    store.saveMap(building);
-                    post(()->{ keyframeAnchors.add(keyframeAnchor); workerBusy=false; lastMapPose=pose; refreshCounts(); detail="建图采集中";
-                        if(keyframes>=ExperimentPolicy.MAX_KEYFRAMES&&state==State.MAPPING) stopMap(); else if(finishMap) persistMap(); });
-                } catch(Exception e) { post(()->{ keyframeAnchor.detach(); workerBusy=false; detail="关键帧失败："+error(e); if(finishMap) persistMap(); }); }
-            });
+            MappingFrame entry=new MappingFrame(observation,pose,keyframeAnchor);
+            if(!mappingQueue.offer(entry)) {
+                MappingFrame redundant=findMostRedundant(mappingQueue,entry);
+                if(redundant!=null) { mappingQueue.remove(redundant); redundant.anchor.detach(); }
+                mappingQueue.offer(entry);
+            }
+            lastMapPose=pose;
+            if(!workerBusy) {
+                workerBusy=true;
+                worker.execute(this::drainMappingQueue);
+            }
         } catch(NotYetAvailableException e) { unavailableImages++; }
         catch(Exception e) { detail="图像采集失败："+error(e); }
+    }
+    private MappingFrame findMostRedundant(Queue<MappingFrame> queue, MappingFrame newItem) {
+        MappingFrame closest=null; double minDistance=Double.POSITIVE_INFINITY;
+        for(MappingFrame f:queue) {
+            double d=f.pose.distance(newItem.pose);
+            if(d<minDistance) { minDistance=d; closest=f; }
+        }
+        return closest;
+    }
+    private void drainMappingQueue() {
+        while(true) {
+            MappingFrame item=mappingQueue.poll();
+            if(item==null) {
+                post(()->{
+                    workerBusy=false;
+                    if(finishMap) persistMap();
+                });
+                break;
+            }
+            MapData building=map;
+            if(building==null) { item.anchor.detach(); continue; }
+            try {
+                localizer.addKeyframe(building,item.observation,item.pose,this::onProgress);
+                store.saveImage(new File(store.root,"maps/"+building.id+"/keyframes"),String.format(Locale.ROOT,"%03d",building.frames.size()-1),item.observation);
+                store.saveMap(building);
+                post(()->{
+                    keyframeAnchors.add(item.anchor);
+                    refreshCounts();
+                    detail="建图采集中 ("+keyframes+"/"+ExperimentPolicy.MAX_KEYFRAMES+")";
+                    if(keyframes>=ExperimentPolicy.MAX_KEYFRAMES&&state==State.MAPPING) stopMap();
+                });
+            } catch(Exception e) {
+                post(()->{ item.anchor.detach(); detail="关键帧失败："+error(e); });
+            }
+        }
     }
     private void captureSingle(Frame frame) {
         try {
@@ -310,7 +350,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
         try {
             record.put("inference_configuration",engine.configuration().id()).put("inference_threads",engine.threads())
                 .put("extractor_backend",engine.configuration().extractor().name()).put("matcher_backend",engine.configuration().matcher().name());
-            Geometry.Solution solution=cloudPose==null?localizer.locate(savedMap,observation,cancelled::get,this::onProgress):null;
+            AbsolutePoseProvider.Snapshot prior=absolutePoseProvider.latest();
+            Geometry.Solution solution=cloudPose==null?localizer.locate(savedMap,observation,prior,cancelled::get,this::onProgress):null;
             Transform pose=cloudPose!=null?cloudPose:solution==null?null:solution.mapFromCamera;
             if(pose!=null) absolutePoseProvider.submitAbsolute(observation.timestampNs,pose,
                 solution==null?identityCovariance():solution.covariance6x6,
@@ -445,6 +486,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
         performance.close();
         historyWorker.shutdown();
         detachOrigin(); detachComparisonAnchors(); cancelResolve(); if(hosting!=null) hosting.cancel();
+        for(MappingFrame f:mappingQueue) f.anchor.detach();
+        mappingQueue.clear();
         if(session!=null) { session.close(); session=null; }
         worker.execute(()->{ if(localizer!=null) localizer.close(); if(engine!=null) try { engine.close(); } catch(Exception ignored) {} }); worker.shutdown();
     }

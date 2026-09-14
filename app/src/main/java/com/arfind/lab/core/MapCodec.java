@@ -46,6 +46,7 @@ public final class MapCodec {
             System.arraycopy(points,0,frame.points,0,n); map.frames.add(frame);
         }
         if(in.read()!=-1) throw new IOException("地图存在额外数据");
+        map.precomputeAll();
         return map;
     }
     private static int bounded(int v,int min,int max) throws IOException { if(v<min||v>max) throw new IOException("地图维度超出范围"); return v; }

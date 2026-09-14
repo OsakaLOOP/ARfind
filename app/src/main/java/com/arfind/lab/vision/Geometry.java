@@ -78,11 +78,54 @@ public final class Geometry {
             }
             Arrays.sort(errors); double rms=Math.sqrt(sum/n);
             if(!Double.isFinite(rms)||rms>2.5||errors[(int)Math.floor((n-1)*0.9)]>4.0) return null;
-            double variance=Math.max(1e-8,rms*rms/Math.max(1,n));
-            double scale=Math.max(0.01,1.0/Math.max(0.03,coverage));
+            // 提取各内点在相机坐标系下的中位深度与三维点空间展宽
+            double[] depths=new double[n];
+            double minWkX=Double.POSITIVE_INFINITY,maxWkX=Double.NEGATIVE_INFINITY;
+            double minWkY=Double.POSITIVE_INFINITY,maxWkY=Double.NEGATIVE_INFINITY;
+            double minWkZ=Double.POSITIVE_INFINITY,maxWkZ=Double.NEGATIVE_INFINITY;
+            double sumU=0,sumV=0;
+            for(int i=0;i<n;i++) {
+                double[] p=opticalFromMap.point(iw[i].x,iw[i].y,iw[i].z);
+                depths[i]=p[2];
+                minWkX=Math.min(minWkX,iw[i].x); maxWkX=Math.max(maxWkX,iw[i].x);
+                minWkY=Math.min(minWkY,iw[i].y); maxWkY=Math.max(maxWkY,iw[i].y);
+                minWkZ=Math.min(minWkZ,iw[i].z); maxWkZ=Math.max(maxWkZ,iw[i].z);
+                sumU+=(ip[i].x-observation.cx)/observation.fx;
+                sumV+=(ip[i].y-observation.cy)/observation.fy;
+            }
+            Arrays.sort(depths);
+            double medianDepth=Math.max(0.15,depths[n/2]);
+            double meanU=sumU/n,meanV=sumV/n;
+            double varU=0,varV=0;
+            for(int i=0;i<n;i++) {
+                double u=(ip[i].x-observation.cx)/observation.fx-meanU;
+                double v=(ip[i].y-observation.cy)/observation.fy-meanV;
+                varU+=u*u; varV+=v*v;
+            }
+            double angularSpread=Math.sqrt(Math.max(1e-4,(varU+varV)/n));
+            double outlierRatio=Math.max(0.0,1.0-(double)n/points.size());
+
+            // 轴向展宽归一化比例
+            double dx=Math.max(0.05,maxWkX-minWkX);
+            double dy=Math.max(0.05,maxWkY-minWkY);
+            double dz=Math.max(0.05,maxWkZ-minWkZ);
+            double dMean=(dx+dy+dz)/3.0;
+            double scaleX=Math.max(0.2,Math.min(5.0,dMean/dx));
+            double scaleY=Math.max(0.2,Math.min(5.0,dMean/dy));
+            double scaleZ=Math.max(0.2,Math.min(5.0,dMean/dz));
+
+            // 像面角方差 (rad^2)
+            double pixelAngleVar=(rms*rms)/(observation.fx*observation.fy);
+            double translationVar=Math.max(1e-7,pixelAngleVar*medianDepth*medianDepth/Math.max(1,n)/Math.max(0.03,coverage)*(1.0+2.0*outlierRatio));
+            double rotationVar=Math.max(1e-7,pixelAngleVar/(Math.max(1,n)*Math.max(0.005,angularSpread*angularSpread))*(1.0+2.0*outlierRatio));
+
             double[] covariance=new double[36];
-            for(int i=0;i<3;i++) covariance[i*6+i]=variance*scale;
-            for(int i=3;i<6;i++) covariance[i*6+i]=variance*scale*4.0;
+            covariance[0]=translationVar*scaleX;
+            covariance[7]=translationVar*scaleY;
+            covariance[14]=translationVar*scaleZ;
+            covariance[21]=rotationVar;
+            covariance[28]=rotationVar;
+            covariance[35]=rotationVar;
             return new Solution(opticalFromMap.inverse().times(Transform.opticalFlip()),points.size(),n,rms,coverage,covariance);
         } catch(CvException|IllegalArgumentException e) { return null; }
     }
