@@ -433,10 +433,10 @@ public final class ExperimentController implements CameraRenderer.Listener {
         var preferences=context.getSharedPreferences("arfind",Context.MODE_PRIVATE);
         String legacy=preferences.getString("inference_backend","CPU");
         String id=preferences.getString("inference_configuration","qnn_gpu_fp32");
-        try { return new LightGlueEngine(context,InferenceBenchmark.configuration(id),640,480,512,512,null); }
+        try { return new LightGlueEngine(context,InferenceBenchmark.configuration(id),null); }
         catch(Exception e) {
             android.util.Log.e("ARfind","所选推理配置初始化失败，采用 CPU",e);
-            preferences.edit().putString("inference_configuration","cpu_original").apply();
+            preferences.edit().putString("inference_configuration","cpu_3").apply();
             return new LightGlueEngine(context);
         }
     }

@@ -1,0 +1,222 @@
+{
+  "keypoint_limit": 512,
+  "model_input": "640x480",
+  "verification_image": "app/src/androidTest/assets/scene.jpg",
+  "source": "D:\\PROJ\\GIT\\ARfind\\.download",
+  "qnn_support_reference": "https://onnxruntime.ai/docs/execution-providers/QNN-ExecutionProvider.html",
+  "extractor_folding": {
+    "scene": {
+      "keypoint_mismatches": 0,
+      "scores_max_delta": 0.0,
+      "descriptor_max_delta": 0.0
+    },
+    "shifted": {
+      "keypoint_mismatches": 0,
+      "scores_max_delta": 0.0,
+      "descriptor_max_delta": 0.0
+    }
+  },
+  "extractor_pruned_nodes": 36,
+  "extractor_signature": {
+    "inputs": {
+      "image": [
+        1,
+        1,
+        480,
+        640
+      ]
+    },
+    "outputs": {
+      "keypoints": [
+        1,
+        512,
+        2
+      ],
+      "scores": [
+        1,
+        512
+      ],
+      "descriptors": [
+        1,
+        512,
+        256
+      ]
+    }
+  },
+  "extractor_rewrite": {
+    "scene": {
+      "keypoint_mismatches": 0,
+      "scores_max_delta": 0.0,
+      "descriptor_max_delta": 0.0
+    },
+    "shifted": {
+      "keypoint_mismatches": 0,
+      "scores_max_delta": 0.0,
+      "descriptor_max_delta": 0.0
+    }
+  },
+  "matcher_folding": {
+    "identical": {
+      "matches0_mismatches": 0,
+      "matches1_mismatches": 0,
+      "mscores0_max_delta": 6.452202796936035e-06,
+      "mscores1_max_delta": 6.452202796936035e-06
+    },
+    "shifted": {
+      "matches0_mismatches": 0,
+      "matches1_mismatches": 0,
+      "mscores0_max_delta": 1.7821788787841797e-05,
+      "mscores1_max_delta": 1.7821788787841797e-05
+    }
+  },
+  "matcher_einsum_rewrites": 28,
+  "matcher_gelu_rewrites": 36,
+  "matcher_pruned_nodes": 33,
+  "matcher_signature": {
+    "inputs": {
+      "kpts0": [
+        1,
+        512,
+        2
+      ],
+      "kpts1": [
+        1,
+        512,
+        2
+      ],
+      "desc0": [
+        1,
+        512,
+        256
+      ],
+      "desc1": [
+        1,
+        512,
+        256
+      ]
+    },
+    "outputs": {
+      "matches0": [
+        1,
+        512
+      ],
+      "matches1": [
+        1,
+        512
+      ],
+      "mscores0": [
+        1,
+        512
+      ],
+      "mscores1": [
+        1,
+        512
+      ]
+    }
+  },
+  "matcher_rewrite": {
+    "identical": {
+      "matches0_mismatches": 0,
+      "matches1_mismatches": 0,
+      "mscores0_max_delta": 7.838010787963867e-06,
+      "mscores1_max_delta": 7.838010787963867e-06
+    },
+    "shifted": {
+      "matches0_mismatches": 0,
+      "matches1_mismatches": 0,
+      "mscores0_max_delta": 1.627206802368164e-05,
+      "mscores1_max_delta": 1.627206802368164e-05
+    }
+  },
+  "models": [
+    {
+      "file": "superpoint_512.onnx",
+      "bytes": 6445406,
+      "sha256": "e3417d14773bb728e421d50414787dd6f3cab84451107ddb351478b734310005"
+    },
+    {
+      "file": "superpoint_lightglue.onnx",
+      "bytes": 45585996,
+      "sha256": "db6854fc0f82eee6964a3913fd20aef11af1be576ab7ce69eed6edf3bc55aa31"
+    }
+  ],
+  "extractor_operators": {
+    "Abs": 2,
+    "Add": 1,
+    "And": 2,
+    "Cast": 5,
+    "Clip": 2,
+    "Concat": 2,
+    "Conv": 12,
+    "Div": 5,
+    "Equal": 3,
+    "Expand": 2,
+    "Floor": 1,
+    "Gather": 3,
+    "Greater": 3,
+    "GridSample": 1,
+    "MaxPool": 8,
+    "Mul": 2,
+    "Not": 2,
+    "Or": 2,
+    "Pad": 1,
+    "Pow": 4,
+    "ReduceSum": 2,
+    "Relu": 10,
+    "Reshape": 5,
+    "Slice": 2,
+    "Softmax": 1,
+    "Squeeze": 1,
+    "Sub": 3,
+    "TopK": 1,
+    "Transpose": 3,
+    "Unsqueeze": 5,
+    "Where": 4
+  },
+  "matcher_operators": {
+    "Add": 147,
+    "And": 2,
+    "ArgMax": 2,
+    "Concat": 74,
+    "Cos": 2,
+    "Div": 38,
+    "Equal": 2,
+    "Exp": 1,
+    "Expand": 2,
+    "Gather": 62,
+    "Gelu": 36,
+    "Gemm": 166,
+    "Greater": 1,
+    "Log": 2,
+    "LogSoftmax": 2,
+    "MatMul": 66,
+    "Mul": 162,
+    "Neg": 36,
+    "Pow": 36,
+    "ReduceMax": 1,
+    "ReduceMean": 72,
+    "Reshape": 424,
+    "Sigmoid": 2,
+    "Sin": 2,
+    "Softmax": 36,
+    "Split": 36,
+    "Sqrt": 36,
+    "Squeeze": 76,
+    "Sub": 36,
+    "Transpose": 119,
+    "Unsqueeze": 78,
+    "Where": 4
+  },
+  "unsupported_operators": {
+    "extractor": {},
+    "matcher": {}
+  },
+  "documentation_gaps": {
+    "extractor": {
+      "Reshape": 5
+    },
+    "matcher": {
+      "Reshape": 424
+    }
+  }
+}

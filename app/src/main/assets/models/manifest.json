@@ -1,12 +1,12 @@
 [
   {
-    "bytes": 5226093,
-    "sha256": "aaefb94ad6dd3624fe4300b39f0f1a77e8739ed6d5430162729fd6a72c265431",
-    "file": "superpoint_512.onnx"
+    "file": "superpoint_512.onnx",
+    "bytes": 6445406,
+    "sha256": "e3417d14773bb728e421d50414787dd6f3cab84451107ddb351478b734310005"
   },
   {
-    "bytes": 46463559,
-    "sha256": "7fbb5814811dbc6d170de1c86bc0352a14691efa32cae33d952b6039258f74ef",
-    "file": "superpoint_lightglue.onnx"
+    "file": "superpoint_lightglue.onnx",
+    "bytes": 45585996,
+    "sha256": "db6854fc0f82eee6964a3913fd20aef11af1be576ab7ce69eed6edf3bc55aa31"
   }
 ]

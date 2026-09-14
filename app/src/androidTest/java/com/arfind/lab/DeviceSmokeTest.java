@@ -56,16 +56,52 @@ public class DeviceSmokeTest {
         byte[] gray=new byte[pixels.length];
         for(int i=0;i<pixels.length;i++) gray[i]=(byte)Color.red(pixels[i]);
         Observation frame=new Observation(1_000_000_000L,512,384,gray,500,500,256,192,Transform.identity());
+        
+        Features cpuFeatures;
+        List<LightGlueEngine.Match> cpuMatches;
+        try(LightGlueEngine cpuEngine=new LightGlueEngine(context, LightGlueEngine.Backend.CPU)) {
+            cpuFeatures=cpuEngine.extract(frame);
+            cpuMatches=cpuEngine.match(cpuFeatures,cpuFeatures);
+        }
+
         long start=SystemClock.elapsedRealtime();
         int count,matches;
         File profile=new File(context.getCacheDir(),"qnn-profile-"+System.currentTimeMillis()); assertTrue(profile.mkdirs());
-        LightGlueEngine.Configuration qnnConfig=new LightGlueEngine.Configuration("qnn_gpu_fp32",LightGlueEngine.Backend.QNN_GPU,LightGlueEngine.Backend.QNN_GPU,3,true,false,false,false);
+        LightGlueEngine.Configuration qnnConfig=new LightGlueEngine.Configuration("qnn_gpu_fp32",LightGlueEngine.Backend.QNN_GPU,LightGlueEngine.Backend.QNN_GPU,3,false,false,false);
         List<Double> qnnTimes=new ArrayList<>();
-        try(LightGlueEngine engine=new LightGlueEngine(context,qnnConfig,512,384,512,512,profile)) {
+        try(LightGlueEngine engine=new LightGlueEngine(context,qnnConfig,profile)) {
             Features features=engine.extract(frame); count=features.keypoints.length;
             List<LightGlueEngine.Match> result=engine.match(features,features); matches=result.size();
             assertTrue(count>=100&&count<=512); assertTrue(matches>count*0.8);
             for(LightGlueEngine.Match match:result) assertEquals(match.a,match.b);
+
+            // CPU 一致性与准确率验证
+            assertEquals(cpuFeatures.keypoints.length, features.keypoints.length);
+            float maxKeyDiff = 0f;
+            float maxDescDiff = 0f;
+            for(int i=0;i<features.keypoints.length;i++) {
+                float minDistanceSq = Float.MAX_VALUE;
+                int bestJ = -1;
+                for(int j=0;j<cpuFeatures.keypoints.length;j++) {
+                    float dx = features.keypoints[i][0] - cpuFeatures.keypoints[j][0];
+                    float dy = features.keypoints[i][1] - cpuFeatures.keypoints[j][1];
+                    float distSq = dx*dx + dy*dy;
+                    if(distSq < minDistanceSq) {
+                        minDistanceSq = distSq;
+                        bestJ = j;
+                    }
+                }
+                maxKeyDiff = Math.max(maxKeyDiff, (float)Math.sqrt(minDistanceSq));
+                if(bestJ != -1) {
+                    for(int d=0; d<features.descriptors[i].length; d++) {
+                        maxDescDiff = Math.max(maxDescDiff, Math.abs(features.descriptors[i][d] - cpuFeatures.descriptors[bestJ][d]));
+                    }
+                }
+            }
+            android.util.Log.i("ARfindTest", "CPU vs QNN GPU maxKeyDiff=" + maxKeyDiff + " maxDescDiff=" + maxDescDiff);
+            assertTrue("Keypoint diff too large: " + maxKeyDiff, maxKeyDiff <= 2.0f); // 允许 2.0 像素误差
+            assertTrue("Descriptor diff too large: " + maxDescDiff, maxDescDiff <= 0.1f); // 允许较大的特征误差
+
             for(int i=0;i<3;i++) { long t=System.nanoTime(); engine.match(features,features); qnnTimes.add((System.nanoTime()-t)/1e6); }
             for(int i=0;i<2;i++) { long t=System.nanoTime(); engine.extract(frame); engine.match(features,features); qnnTimes.add((System.nanoTime()-t)/1e6); }
             List<String> files=engine.endProfiling();

@@ -65,7 +65,7 @@
 37. [ORT 1.23.2 Java Session](https://github.com/microsoft/onnxruntime/blob/v1.23.2/java/src/main/java/ai/onnxruntime/OrtSession.java)：核实 `addNnapi`、`addXnnpack`、`setSymbolicDimensionValue`、`enableProfiling`、`endProfiling` 的真实签名。
 38. [ORT 1.23.2 NNAPIFlags](https://github.com/microsoft/onnxruntime/blob/v1.23.2/java/src/main/java/ai/onnxruntime/providers/NNAPIFlags.java)：`USE_FP16`、`USE_NCHW`、`CPU_DISABLED`、`CPU_ONLY`。
 39. [LightGlue-ONNX v0.1.0 模型代码](https://github.com/fabio-sim/LightGlue-ONNX/blob/v0.1.0/lightglue_onnx/lightglue.py)：默认 9 层，`depth_confidence=-1`、`width_confidence=-1`，关闭提前退出与点裁剪；不能直接套用 PyTorch 自适应版本的性能结论。
-40. [QNN Execution Provider](https://onnxruntime.ai/docs/execution-providers/QNN-ExecutionProvider.html)：Qualcomm GPU/HTP 后端、Android 编译、模型形状、量化与校准、上下文缓存。当前 Android AAR 的实际 provider 集合为 CPU、NNAPI、XNNPACK，QNN 需要额外运行库与构建工作。
+40. [QNN Execution Provider](https://onnxruntime.ai/docs/execution-providers/QNN-ExecutionProvider.html)：Qualcomm GPU/HTP 后端、Android 编译、模型形状、量化与校准、上下文缓存、`soc_model`/`htp_arch`、`ep.context_*`、`session.disable_cpu_ep_fallback`。页面中的支持算子清单已逐项转录到 `scripts/export_static_fp32.py` 的 `QNN_SUPPORTED_OPERATORS`，用于导出后的整图核对；该清单没有列出 `Reshape`。当前 Android AAR 的实际 provider 集合为 CPU、NNAPI、XNNPACK，QNN 需要额外运行库与构建工作。
 41. [Android NNAPI CPU fallback（中文）](https://developer.android.com/ndk/guides/neuralnetworks?hl=zh-cn#cpu-fallback)：NNAPI 设备分配、CPU fallback、`nnapi-reference` 与设备选择行为。
 42. [ONNX Runtime NNAPI Execution Provider（中文）](https://runtime.onnx.org.cn/docs/execution-providers/NNAPI-ExecutionProvider.html)：FP16 relaxed precision、`CPU_DISABLED`、动态形状和支持算子说明。
 

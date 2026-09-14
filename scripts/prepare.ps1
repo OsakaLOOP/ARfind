@@ -34,17 +34,14 @@ foreach ($p in $packages) {
     }
     Write-Output ('已准备：' + $p.File)
 }
+# 原始动态模型改写为固定形状的 FP32 资产，由导出脚本负责一致性检查与 manifest.json。
+$python = Get-Command python -ErrorAction SilentlyContinue
+if (!$python) { throw '未找到 python，无法导出固定形状 ONNX 模型' }
+$exporter = Join-Path $root 'scripts/export_static_fp32.py'
 $modelRoot = Join-Path $root 'app/src/main/assets/models'
-New-Item -ItemType Directory -Force -Path $modelRoot | Out-Null
-$modelManifest = @()
-foreach ($name in @('superpoint_512.onnx','superpoint_lightglue.onnx')) {
-    $source = Join-Path $downloadRoot $name
-    if (!(Test-Path $source)) { throw "缺少模型：$name" }
-    Copy-Item -LiteralPath $source -Destination (Join-Path $modelRoot $name) -Force
-    $modelManifest += @{ file=$name; sha256=(Get-FileHash $source -Algorithm SHA256).Hash.ToLowerInvariant(); bytes=(Get-Item $source).Length }
-}
+& $python.Source $exporter --source $downloadRoot --destination $modelRoot
+if ($LASTEXITCODE -ne 0) { throw '模型导出未通过一致性检查' }
 $utf8 = [System.Text.UTF8Encoding]::new($false)
-[System.IO.File]::WriteAllText((Join-Path $modelRoot 'manifest.json'), ($modelManifest | ConvertTo-Json), $utf8)
 [System.IO.File]::WriteAllText((Join-Path $root 'local.properties'), ('sdk.dir=' + $sdkRoot.Replace('\','/') + "`n"), $utf8)
 Write-Output '准备完成。首次使用 SDK 请执行许可证确认：'
 Write-Output (Join-Path $sdkRoot 'cmdline-tools/13.0/bin/sdkmanager.bat')

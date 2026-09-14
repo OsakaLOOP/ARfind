@@ -46,10 +46,10 @@ dependencies {
 
 tasks.register('verifyModels') {
     doLast {
-        ['superpoint_512.onnx': 5226093L, 'superpoint_lightglue.onnx': 46463559L].each { name, size ->
+        ['superpoint_512.onnx': 6445406L, 'superpoint_lightglue.onnx': 45585996L].each { name, size ->
             def model = file("src/main/assets/models/$name")
             if (!model.exists() || model.length() != size) {
-                throw new GradleException("模型缺失或文件大小不符：$name；请执行 scripts/prepare.ps1")
+                throw new GradleException("模型缺失或文件大小不符：$name；请执行 scripts/prepare.ps1 重新导出")
             }
         }
     }

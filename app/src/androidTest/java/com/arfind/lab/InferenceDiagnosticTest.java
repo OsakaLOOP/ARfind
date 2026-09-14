@@ -41,7 +41,7 @@ public final class InferenceDiagnosticTest {
         for(var config:InferenceBenchmark.configurations()) {
             if(config.extractor()==LightGlueEngine.Backend.NNAPI) continue;
             JSONObject value=new JSONObject().put("configuration",config.id()); replay.put(value);
-            try(var engine=new LightGlueEngine(context,config,width,height,512,512,null); var localizer=new Localizer(engine)) {
+            try(var engine=new LightGlueEngine(context,config,null); var localizer=new Localizer(engine)) {
                 for(int i=0;i<2;i++) {
                     JSONArray stages=new JSONArray(); long start=System.nanoTime();
                     var solution=localizer.locate(map,sample,()->false,p->{ try { stages.put(p.json()); } catch(JSONException e) { throw new IllegalStateException(e); } });

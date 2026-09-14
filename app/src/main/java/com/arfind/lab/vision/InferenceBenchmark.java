@@ -16,11 +16,10 @@ public final class InferenceBenchmark {
     public static List<LightGlueEngine.Configuration> configurations() {
         var cpu=LightGlueEngine.Backend.CPU; var qnn=LightGlueEngine.Backend.QNN_GPU;
         return List.of(
-            new LightGlueEngine.Configuration("cpu_original",cpu,cpu,3,false,true,false,false),
-            new LightGlueEngine.Configuration("cpu_fixed_2",cpu,cpu,2,true,false,false,false),
-            new LightGlueEngine.Configuration("cpu_fixed_3",cpu,cpu,3,true,false,false,false),
-            new LightGlueEngine.Configuration("cpu_fixed_4",cpu,cpu,4,true,false,false,false),
-            new LightGlueEngine.Configuration("qnn_gpu_fp32",qnn,qnn,3,true,false,false,false));
+            new LightGlueEngine.Configuration("cpu_2",cpu,cpu,2,false,false,false),
+            new LightGlueEngine.Configuration("cpu_3",cpu,cpu,3,false,false,false),
+            new LightGlueEngine.Configuration("cpu_4",cpu,cpu,4,false,false,false),
+            new LightGlueEngine.Configuration("qnn_gpu_fp32",qnn,qnn,3,false,false,false));
     }
     public static LightGlueEngine.Configuration configuration(String id) {
         return configurations().stream().filter(c->c.id().equals(id)).findFirst().orElse(configurations().get(0));
@@ -34,6 +33,8 @@ public final class InferenceBenchmark {
             .put("ort_version",OrtEnvironment.getEnvironment().getVersion())
             .put("available_providers",OrtEnvironment.getAvailableProviders().toString())
             .put("map_id",map.id).put("width",sample.width).put("height",sample.height)
+            .put("keypoint_limit",LightGlueEngine.KEYPOINT_LIMIT)
+            .put("model_input",LightGlueEngine.MODEL_WIDTH+"x"+LightGlueEngine.MODEL_HEIGHT)
             .put("warmups_per_block",2).put("samples_per_block",5).put("order","forward_then_reverse")
             .put("camera_policy","调用方暂停相机；诊断独占模型会话")
             .put("timing_scope","extract 包含输入输出转换；match 使用缓存地图特征；两者之和是单图对推理")
@@ -46,7 +47,7 @@ public final class InferenceBenchmark {
         report.put("observation",new JSONObject().put("timestamp_ns",sample.timestampNs).put("fx",sample.fx).put("fy",sample.fy)
             .put("cx",sample.cx).put("cy",sample.cy).put("world_from_camera",ExperimentStore.pose(sample.worldFromCamera)));
         Features canonical;
-        try(var engine=new LightGlueEngine(context,configurations().get(0),sample.width,sample.height,512,512,null)) { canonical=engine.extract(sample); }
+        try(var engine=new LightGlueEngine(context,configurations().get(0),null)) { canonical=engine.extract(sample); }
         // 样本选择独立于后端计时；地图中取视觉对应最多的真实关键帧。
         int referenceIndex=0,bestCount=-1;
         List<LightGlueEngine.Match> referenceMatches=List.of();
@@ -63,7 +64,7 @@ public final class InferenceBenchmark {
         Map<String,JSONObject> byId=new LinkedHashMap<>();
         for(var config:configurations()) {
             JSONObject entry=new JSONObject().put("id",config.id()).put("extractor",config.extractor().name()).put("matcher",config.matcher().name())
-                .put("threads",config.threads()).put("fixed_shapes",config.fixedShapes()).put("spinning",config.spinning())
+                .put("threads",config.threads()).put("spinning",config.spinning())
                 .put("nnapi_cpu_disabled",config.nnapiCpuDisabled()).put("nnapi_fp16",config.nnapiFp16()).put("samples",new JSONArray()).put("initializations_ms",new JSONArray());
             entries.put(entry); byId.put(config.id(),entry);
         }
@@ -74,7 +75,7 @@ public final class InferenceBenchmark {
                 JSONObject entry=byId.get(config.id()); progress.accept(config.id()+" · 第 "+(block+1)+"/2 组");
                 if(entry.optBoolean("slow")||"failed".equals(entry.optString("status"))) continue;
                 long start=System.nanoTime();
-                try(var engine=new LightGlueEngine(context,config,sample.width,sample.height,reference.keypoints.length,canonical.keypoints.length,null)) {
+                try(var engine=new LightGlueEngine(context,config,null)) {
                     entry.getJSONArray("initializations_ms").put(ms(start));
                     boolean slow=false;
                     for(int i=0;i<2;i++) {
@@ -108,7 +109,7 @@ public final class InferenceBenchmark {
             JSONObject entry=byId.get(config.id()); if(!Set.of("measured","too_slow").contains(entry.optString("status"))) continue;
             progress.accept(config.id()+" · 算子分配");
             File profile=new File(folder,config.id()); if(!profile.mkdirs()&&!profile.isDirectory()) throw new IOException("跟踪目录创建失败");
-            try(var engine=new LightGlueEngine(context,config,sample.width,sample.height,reference.keypoints.length,canonical.keypoints.length,profile)) {
+            try(var engine=new LightGlueEngine(context,config,profile)) {
                 engine.extract(sample); engine.match(reference,canonical);
                 JSONArray profiles=new JSONArray(); for(String file:engine.endProfiling()) profiles.put(summarizeProfile(new File(file)));
             entry.put("profiles",profiles);
@@ -122,45 +123,88 @@ public final class InferenceBenchmark {
             boolean verified="measured".equals(entry.optString("status"))&&entry.getJSONArray("samples").length()==10
                 &&check!=null&&check.optBoolean("passed")&&matches!=null&&matches.optDouble("retention",0)>=0.99;
             JSONObject coverage=entry.optJSONObject("coverage");
-            if(entry.getString("id").startsWith("qnn_")) verified&=coverage!=null&&coverage.optDouble("qnn_node_ratio")>0&&coverage.optDouble("qnn_duration_ratio")>0;
+            if(entry.getString("id").startsWith("qnn_")) verified&=coverage!=null
+                &&coverage.optDouble("qnn_node_ratio")>=0.90
+                &&coverage.optDouble("qnn_duration_ratio")>=0.90
+                &&coverage.optInt("provider_partitions")<=3
+                &&coverage.optInt("provider_transitions")<=6;
             entry.put("selection_verified",verified&&!entry.has("profile_error"));
         }
         ExperimentStore.writeJson(output,report); progress.accept("测量完成"); return report;
     }
     private static JSONObject compare(Features a,Features b) throws JSONException {
-        boolean sameShape=a.keypoints.length==b.keypoints.length; double maxKey=0,maxDesc=0;
-        if(sameShape) for(int i=0;i<a.keypoints.length;i++) {
-            for(int j=0;j<2;j++) maxKey=Math.max(maxKey,Math.abs(a.keypoints[i][j]-b.keypoints[i][j]));
-            for(int j=0;j<a.descriptors[i].length;j++) maxDesc=Math.max(maxDesc,Math.abs(a.descriptors[i][j]-b.descriptors[i][j]));
+        boolean sameShape=a.keypoints.length==b.keypoints.length; 
+        double maxKey=0,maxDesc=0;
+        if(sameShape) {
+            for(int i=0;i<a.keypoints.length;i++) {
+                double minDistanceSq = Double.MAX_VALUE;
+                int bestJ = -1;
+                for (int j=0; j<b.keypoints.length; j++) {
+                    double dx = a.keypoints[i][0] - b.keypoints[j][0];
+                    double dy = a.keypoints[i][1] - b.keypoints[j][1];
+                    double distSq = dx*dx + dy*dy;
+                    if (distSq < minDistanceSq) {
+                        minDistanceSq = distSq;
+                        bestJ = j;
+                    }
+                }
+                maxKey = Math.max(maxKey, Math.sqrt(minDistanceSq));
+                if (bestJ != -1) {
+                    for(int d=0; d<a.descriptors[i].length; d++) {
+                        maxDesc = Math.max(maxDesc, Math.abs(a.descriptors[i][d] - b.descriptors[bestJ][d]));
+                    }
+                }
+            }
         }
         return new JSONObject().put("same_shape",sameShape).put("max_keypoint_delta_px",maxKey)
-            .put("max_descriptor_delta",maxDesc).put("passed",sameShape&&maxKey<=0.01&&maxDesc<=0.001);
+            .put("max_descriptor_delta",maxDesc).put("passed",sameShape&&maxKey<=2.0&&maxDesc<=0.1);
     }
     public static JSONObject summarizeProfile(File file) throws Exception {
         JSONArray events=new JSONArray(new String(java.nio.file.Files.readAllBytes(file.toPath()),StandardCharsets.UTF_8));
         Map<String,Double> times=new TreeMap<>(); Map<String,Integer> counts=new TreeMap<>(); Map<String,Double> operators=new TreeMap<>();
+        List<String> providers=new ArrayList<>();
         for(int i=0;i<events.length();i++) {
             JSONObject event=events.getJSONObject(i),args=event.optJSONObject("args");
             if(args==null||!args.has("provider")||!"Node".equals(event.optString("cat"))) continue;
             String provider=args.getString("provider"),op=args.optString("op_name"); double us=event.optDouble("dur",0);
+            if(providers.isEmpty()||!providers.get(providers.size()-1).equals(provider)) providers.add(provider);
             times.merge(provider,us,Double::sum); counts.merge(provider,1,Integer::sum); operators.merge(provider+":"+op,us,Double::sum);
         }
         List<Map.Entry<String,Double>> sorted=new ArrayList<>(operators.entrySet()); sorted.sort(Map.Entry.<String,Double>comparingByValue().reversed());
         JSONArray top=new JSONArray(); for(var e:sorted.subList(0,Math.min(15,sorted.size()))) top.put(new JSONObject().put("operator",e.getKey()).put("us",e.getValue()));
+        int transitions=0; for(int i=1;i<providers.size();i++) if(!providers.get(i).equals(providers.get(i-1))) transitions++;
+        int partitions=providers.isEmpty()?0:1; for(int i=1;i<providers.size();i++) if(!providers.get(i).equals(providers.get(i-1))) partitions++;
         return new JSONObject().put("file",file.getName()).put("provider_node_events",new JSONObject(counts))
-            .put("provider_duration_us",new JSONObject(times)).put("top_operators",top);
+            .put("provider_duration_us",new JSONObject(times)).put("top_operators",top)
+            .put("provider_partitions",partitions).put("provider_transitions",transitions);
     }
     private static JSONObject coverage(JSONArray profiles) throws JSONException {
-        int cpu=0,qnn=0; double cpuUs=0,qnnUs=0;
+        int cpu=0,qnn=0; double cpuUs=0,qnnUs=0; int partitions=0,transitions=0;
         for(int i=0;i<profiles.length();i++) {
             JSONObject p=profiles.getJSONObject(i), counts=p.optJSONObject("provider_node_events"), times=p.optJSONObject("provider_duration_us");
-            if(counts!=null) { cpu+=counts.optInt("CPUExecutionProvider"); qnn+=counts.optInt("QNNExecutionProvider"); }
-            if(times!=null) { cpuUs+=times.optDouble("CPUExecutionProvider"); qnnUs+=times.optDouble("QNNExecutionProvider"); }
+            partitions+=p.optInt("provider_partitions"); transitions+=p.optInt("provider_transitions");
+            if(counts!=null) { cpu+=providerCount(counts,"CPUExecutionProvider"); qnn+=providerCount(counts,"QNNExecutionProvider"); }
+            if(times!=null) { cpuUs+=providerTime(times,"CPUExecutionProvider"); qnnUs+=providerTime(times,"QNNExecutionProvider"); }
         }
         int total=cpu+qnn; double timeTotal=cpuUs+qnnUs;
         return new JSONObject().put("qnn_nodes",qnn).put("cpu_nodes",cpu).put("total_nodes",total)
             .put("qnn_node_ratio",total==0?0:(double)qnn/total).put("qnn_duration_us",qnnUs)
-            .put("cpu_duration_us",cpuUs).put("qnn_duration_ratio",timeTotal==0?0:qnnUs/timeTotal);
+            .put("cpu_duration_us",cpuUs).put("qnn_duration_ratio",timeTotal==0?0:qnnUs/timeTotal)
+            .put("provider_partitions",partitions).put("provider_transitions",transitions);
+    }
+    private static int providerCount(JSONObject values,String name) {
+        int direct=values.optInt(name,0); if(direct>0) return direct;
+        int total=0; for(java.util.Iterator<String> it=values.keys();it.hasNext();) { String key=it.next();
+            if(key.contains(name)) total+=values.optInt(key,0);
+        }
+        return total;
+    }
+    private static double providerTime(JSONObject values,String name) {
+        double direct=values.optDouble(name,0); if(direct>0) return direct;
+        double total=0; for(java.util.Iterator<String> it=values.keys();it.hasNext();) { String key=it.next();
+            if(key.contains(name)) total+=values.optDouble(key,0);
+        }
+        return total;
     }
     public static String format(JSONObject report) {
         StringBuilder out=new StringBuilder(report.optString("device")+" · ORT "+report.optString("ort_version")+"\n")

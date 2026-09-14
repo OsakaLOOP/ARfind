@@ -282,7 +282,7 @@ public final class MainActivity extends Activity implements ExperimentController
             RadioButton option=new RadioButton(this); option.setId(View.generateViewId()); option.setText(config.id()); option.setTextColor(TEXT); option.setTextSize(14); option.setMinHeight(dp(44));
             group.addView(option,new RadioGroup.LayoutParams(-1,-2)); option.setChecked(config.id().equals(selected));
             option.setOnClickListener(v->{
-                boolean verified=config.id().equals("cpu_original")||config.id().equals("qnn_gpu_fp32");
+                boolean verified=config.id().equals("cpu_3")||config.id().equals("qnn_gpu_fp32");
                 try {
                     JSONArray results=new JSONObject(preferences.getString("benchmark_json","{}")).optJSONArray("configurations");
                     if(results!=null) for(int i=0;i<results.length();i++) { JSONObject result=results.getJSONObject(i); if(config.id().equals(result.optString("id"))) verified|=result.optBoolean("selection_verified"); }

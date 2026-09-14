@@ -2,7 +2,15 @@
   "onnxruntime": "1.27.0",
   "platform": "Windows CPU",
   "extractor_inputs": [
-    "image"
+    {
+      "name": "image",
+      "shape": [
+        1,
+        1,
+        480,
+        640
+      ]
+    }
   ],
   "extractor_outputs": [
     {
@@ -10,7 +18,7 @@
       "type": "tensor(int64)",
       "shape": [
         1,
-        "num_keypoints",
+        512,
         2
       ]
     },
@@ -19,28 +27,60 @@
       "type": "tensor(float)",
       "shape": [
         1,
-        "num_keypoints"
+        512
       ]
     },
     {
       "name": "descriptors",
       "type": "tensor(float)",
       "shape": [
-        "num_keypoints",
-        "num_keypoints",
-        "Transposedescriptors_dim_2"
+        1,
+        512,
+        256
       ]
     }
   ],
   "matcher_inputs": [
-    "kpts0",
-    "kpts1",
-    "desc0",
-    "desc1"
+    {
+      "name": "kpts0",
+      "shape": [
+        1,
+        512,
+        2
+      ]
+    },
+    {
+      "name": "kpts1",
+      "shape": [
+        1,
+        512,
+        2
+      ]
+    },
+    {
+      "name": "desc0",
+      "shape": [
+        1,
+        512,
+        256
+      ]
+    },
+    {
+      "name": "desc1",
+      "shape": [
+        1,
+        512,
+        256
+      ]
+    }
   ],
-  "keypoints": 512,
-  "identity_matches": 503,
-  "translated_matches": 463,
+  "keypoint_limit": 512,
+  "model_input": "640x480",
+  "detected_keypoints": 512,
+  "shifted_keypoints": 512,
+  "identity_matches": 504,
+  "padded_matches": 0,
+  "translated_matches": 476,
   "translation_median_error_px": 0.0,
-  "total_seconds": 7.025
+  "total_seconds": 2.231
 }

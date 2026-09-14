@@ -14,7 +14,7 @@
 | superpoint_512.onnx | https://github.com/fabio-sim/LightGlue-ONNX/releases/download/v0.1.0/superpoint_512.onnx |
 | superpoint_lightglue.onnx | https://github.com/fabio-sim/LightGlue-ONNX/releases/download/v0.1.0/superpoint_lightglue.onnx |
 
-准备脚本采用项目内 SDK，避免修改系统环境变量。JDK 17 可使用本机 `C:\Program Files\Java\jdk-17`。Maven 依赖在首次构建时下载，需访问 Google Maven 和 Maven Central。
+准备脚本采用项目内 SDK，避免修改系统环境变量，并在复制模型后调用 `scripts/export_static_fp32.py`，把下载的原始动态模型改写为固定形状 FP32 资产，同时写出 `manifest.json`。导出过程会与原始模型逐输出比对，并把报告写入 `artifacts/model-export-report.json`；模型改动后可用 `python scripts/verify-models.py` 在仓库真实照片上复核匹配结果。JDK 17 可使用本机 `C:\Program Files\Java\jdk-17`。Maven 依赖在首次构建时下载，需访问 Google Maven 和 Maven Central。
 
 ```powershell
 pwsh -File scripts/prepare.ps1
