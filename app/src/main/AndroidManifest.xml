@@ -8,6 +8,8 @@
     <application android:theme="@style/AppTheme" android:label="ARfind"
         android:icon="@drawable/ic_launcher" android:allowBackup="false"
         android:supportsRtl="true" android:usesCleartextTraffic="false">
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL_system.so" android:required="false" />
         <meta-data android:name="com.google.ar.core" android:value="required" />
         <meta-data android:name="com.google.android.ar.API_KEY" android:value="${arcoreApiKey}" />
         <activity android:name=".MainActivity" android:exported="true"

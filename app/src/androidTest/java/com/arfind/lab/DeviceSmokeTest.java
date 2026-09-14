@@ -14,6 +14,7 @@ import org.junit.runner.RunWith;
 import org.opencv.android.OpenCVLoader;
 import java.io.*;
 import java.util.*;
+import org.json.JSONObject;
 import static org.junit.Assert.*;
 
 @RunWith(AndroidJUnit4.class)
@@ -43,6 +44,38 @@ public class DeviceSmokeTest {
             Bitmap decoded=reader.getFrameAtTime(1_000_000); assertNotNull(decoded); decoded.recycle();
         }
         android.util.Log.i("ARfindTest","features="+count+" identity_matches="+matches+" model_and_video_ms="+(SystemClock.elapsedRealtime()-start)+" video_bytes="+video.length());
+        bitmap.recycle(); small.recycle();
+    }
+    @Test public void qnnGpuRunsRealModel() throws Exception {
+        Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        Context tests=InstrumentationRegistry.getInstrumentation().getContext();
+        Bitmap bitmap;
+        try(InputStream in=tests.getAssets().open("scene.jpg")) { bitmap=BitmapFactory.decodeStream(in); }
+        assertNotNull(bitmap);
+        Bitmap small=Bitmap.createScaledBitmap(bitmap,512,384,true); int[] pixels=new int[512*384]; small.getPixels(pixels,0,512,0,0,512,384);
+        byte[] gray=new byte[pixels.length];
+        for(int i=0;i<pixels.length;i++) gray[i]=(byte)Color.red(pixels[i]);
+        Observation frame=new Observation(1_000_000_000L,512,384,gray,500,500,256,192,Transform.identity());
+        long start=SystemClock.elapsedRealtime();
+        int count,matches;
+        File profile=new File(context.getCacheDir(),"qnn-profile-"+System.currentTimeMillis()); assertTrue(profile.mkdirs());
+        LightGlueEngine.Configuration qnnConfig=new LightGlueEngine.Configuration("qnn_gpu_fp32",LightGlueEngine.Backend.QNN_GPU,LightGlueEngine.Backend.QNN_GPU,3,true,false,false,false);
+        List<Double> qnnTimes=new ArrayList<>();
+        try(LightGlueEngine engine=new LightGlueEngine(context,qnnConfig,512,384,512,512,profile)) {
+            Features features=engine.extract(frame); count=features.keypoints.length;
+            List<LightGlueEngine.Match> result=engine.match(features,features); matches=result.size();
+            assertTrue(count>=100&&count<=512); assertTrue(matches>count*0.8);
+            for(LightGlueEngine.Match match:result) assertEquals(match.a,match.b);
+            for(int i=0;i<3;i++) { long t=System.nanoTime(); engine.match(features,features); qnnTimes.add((System.nanoTime()-t)/1e6); }
+            for(int i=0;i<2;i++) { long t=System.nanoTime(); engine.extract(frame); engine.match(features,features); qnnTimes.add((System.nanoTime()-t)/1e6); }
+            List<String> files=engine.endProfiling();
+            for(String path:files) {
+                JSONObject summary=InferenceBenchmark.summarizeProfile(new File(path));
+                android.util.Log.i("ARfindQnnProfile",summary.toString());
+                assertTrue("QNN profile must contain QNN provider events",summary.optJSONObject("provider_node_events").has("QNNExecutionProvider"));
+            }
+        }
+        android.util.Log.i("ARfindQnnTest","qnn_gpu features="+count+" identity_matches="+matches+" samples_ms="+qnnTimes+" elapsed_ms="+(SystemClock.elapsedRealtime()-start)+" profile="+profile);
         bitmap.recycle(); small.recycle();
     }
     @Test public void pnpRecoversKnownMetricPoseWithOutliers() {

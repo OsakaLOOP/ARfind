@@ -53,3 +53,28 @@
 - Pose：World Coordinate Space；Fields（IDENTITY）；Public Constructors（Pose）；Public Methods（compose、extractRotation、extractTranslation、getRotationQuaternion、getTransformedAxis、getTranslation、getXAxis、getYAxis、getZAxis、inverse、makeInterpolated、makeRotation、makeTranslation、qw、qx、qy、qz、rotateVector、toMatrix、toString、transformPoint、tx、ty、tz）；Inherited Methods。
 - Working with Anchors：Why use anchors?；How anchors work；Use anchors in your scene（Pick an anchor context、Anchor one or more objects）；Anchor guidelines（Reuse anchors when possible、Keep objects close to anchors、Detach unused anchors）；Types of anchors。
 - Camera：Public Methods（equals、getDisplayOrientedPose、getImageIntrinsics、getPose、getProjectionMatrix、getTextureIntrinsics、getTrackingFailureReason、getTrackingState、getViewMatrix、hashCode）；Inherited Methods。
+
+## 推理性能调查（2026-09-13）
+
+31. [NNAPI Execution Provider](https://onnxruntime.ai/docs/execution-providers/NNAPI-ExecutionProvider.html)：默认 NNAPI 可使用 CPU reference；`CPU_DISABLED` 可禁用该设备类型，ORT CPU 对不支持算子的处理仍需单独检查。
+32. [固定动态维度](https://onnxruntime.ai/docs/tutorials/mobile/helpers/make-dynamic-shape-fixed.html)：NNAPI 动态输入限制、固定符号维度与完整输入形状的方法。
+33. [XNNPACK Execution Provider](https://onnxruntime.ai/docs/execution-providers/Xnnpack-ExecutionProvider.html)：Android Maven 包内提供 XNNPACK；推荐 ORT 单线程、关闭 spinning 并独立设置 XNNPACK 线程数。算子支持范围包含卷积与部分二维矩阵运算。
+34. [ORT 线程管理](https://onnxruntime.ai/docs/performance/tune-performance/threading.html)：线程池竞争、spinning、线程数、亲和性。网页可能包含新版本功能，项目仅使用 1.23.2 已存在的配置键。
+35. [ORT profiling](https://onnxruntime.ai/docs/performance/tune-performance/profiling-tools.html)：JSON 跟踪记录各算子耗时与线程信息，可由 Perfetto 分析。跟踪采集与性能计时独立执行。
+36. [ORT 图优化](https://onnxruntime.ai/docs/performance/model-optimizations/graph-optimizations.html)：Basic、Extended、Layout 优化及离线优化的后端和硬件适用条件。
+37. [ORT 1.23.2 Java Session](https://github.com/microsoft/onnxruntime/blob/v1.23.2/java/src/main/java/ai/onnxruntime/OrtSession.java)：核实 `addNnapi`、`addXnnpack`、`setSymbolicDimensionValue`、`enableProfiling`、`endProfiling` 的真实签名。
+38. [ORT 1.23.2 NNAPIFlags](https://github.com/microsoft/onnxruntime/blob/v1.23.2/java/src/main/java/ai/onnxruntime/providers/NNAPIFlags.java)：`USE_FP16`、`USE_NCHW`、`CPU_DISABLED`、`CPU_ONLY`。
+39. [LightGlue-ONNX v0.1.0 模型代码](https://github.com/fabio-sim/LightGlue-ONNX/blob/v0.1.0/lightglue_onnx/lightglue.py)：默认 9 层，`depth_confidence=-1`、`width_confidence=-1`，关闭提前退出与点裁剪；不能直接套用 PyTorch 自适应版本的性能结论。
+40. [QNN Execution Provider](https://onnxruntime.ai/docs/execution-providers/QNN-ExecutionProvider.html)：Qualcomm GPU/HTP 后端、Android 编译、模型形状、量化与校准、上下文缓存。当前 Android AAR 的实际 provider 集合为 CPU、NNAPI、XNNPACK，QNN 需要额外运行库与构建工作。
+41. [Android NNAPI CPU fallback（中文）](https://developer.android.com/ndk/guides/neuralnetworks?hl=zh-cn#cpu-fallback)：NNAPI 设备分配、CPU fallback、`nnapi-reference` 与设备选择行为。
+42. [ONNX Runtime NNAPI Execution Provider（中文）](https://runtime.onnx.org.cn/docs/execution-providers/NNAPI-ExecutionProvider.html)：FP16 relaxed precision、`CPU_DISABLED`、动态形状和支持算子说明。
+
+### 本次完整标题索引
+
+- NNAPI：Requirements；Install；Build；Usage；Configuration Options（NNAPI_FLAG_USE_FP16、NNAPI_FLAG_USE_NCHW、NNAPI_FLAG_CPU_DISABLED、NNAPI_FLAG_CPU_ONLY）；Supported ops。
+- Making dynamic input shapes fixed：Usage；Making a symbolic dimension fixed；Making an input shape fixed。
+- XNNPACK：Install；Build；Usage；Configuration Options（Recommended configuration、Available Options）；Supported ops。
+- Thread management：Set number of intra-op threads；Thread spinning behavior（Spin duration、Spin backoff）；Set number of inter-op threads；Set intra-op thread affinity；Numa support and performance tuning；Custom threading callbacks；Usage in custom ops。
+- Profiling Tools：In-code performance profiling；Execution Provider Profiling；Qualcomm QNN EP（Cross-Platform CSV Tracing、TraceLogging ETW Profiling）；GPU Profiling。
+- Graph Optimizations：Graph Optimization Levels（Basic、Extended、Layout）；Online/Offline Mode；Usage（Levels、Offline mode：Python、C、C#、C++ API Example）。
+- QNN：Install Pre-requisites（QNN Version Requirements）；Build；Pre-built Packages；Qualcomm AI Hub；Configuration Options（EP Provider Options、Run Options）；Supported ONNX operators；Running a model with HTP（Model requirements、Generating a quantized model、Running a quantized model on Windows ARM64）；Running a model with GPU；QNN context binary cache feature（Dump context、Configure path、Enable embed mode）；QNN EP Profiling（General Usage、Optrace-Level Profiling、Optrace Setup、Generating QHAS Data、Additional References）；QNN EP weight sharing；Usage（C++、Python、Inference example）；Error handling（HTP SSR）；Add new operator support（Example PRs）；Mixed precision support；LoRAv2 support。
