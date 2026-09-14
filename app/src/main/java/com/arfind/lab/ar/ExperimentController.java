@@ -32,7 +32,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private final PerformanceMonitor performance;
     /** 后台推理最多保留一个运行任务和一个待处理任务，避免建图时无界积压。 */
     private final ThreadPoolExecutor worker=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
-        new ArrayBlockingQueue<>(1),r->new Thread(r,"arfind-inference"),new ThreadPoolExecutor.AbortPolicy());
+        new ArrayBlockingQueue<>(16),r->new Thread(r,"arfind-inference"),new ThreadPoolExecutor.AbortPolicy());
     private final ExecutorService historyWorker=Executors.newSingleThreadExecutor(r->new Thread(r,"arfind-history"));
     private final ConcurrentLinkedQueue<Runnable> callbacks=new ConcurrentLinkedQueue<>();
     private final AtomicBoolean cancelled=new AtomicBoolean();
