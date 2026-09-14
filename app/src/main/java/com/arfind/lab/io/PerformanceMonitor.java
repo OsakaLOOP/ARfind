@@ -35,21 +35,24 @@ public final class PerformanceMonitor implements AutoCloseable {
         } catch(JSONException e) { android.util.Log.e("ARfind","性能事件记录失败",e); }
     }
     public synchronized JSONObject snapshot(boolean finish) throws JSONException {
-        JSONObject totals=new JSONObject(); int peakPss=0;
+        JSONObject totals=new JSONObject(),stageStats=new JSONObject(); int peakPss=0;
+        Map<String,List<Double>> durations=new LinkedHashMap<>();
         for(JSONObject event:events) {
             String stage=event.getString("stage"); double ms=event.getJSONObject("data").optDouble("duration_ms",0);
-            if(ms>0) totals.put(stage,totals.optDouble(stage,0)+ms);
+            if(ms>0) { totals.put(stage,totals.optDouble(stage,0)+ms); durations.computeIfAbsent(stage,k->new ArrayList<>()).add(ms); }
         }
+        for(Map.Entry<String,List<Double>> entry:durations.entrySet()) { List<Double> values=entry.getValue(); Collections.sort(values); stageStats.put(entry.getKey(),new JSONObject().put("count",values.size()).put("p50_ms",percentile(values,.5)).put("p95_ms",percentile(values,.95)).put("min_ms",values.get(0)).put("max_ms",values.get(values.size()-1))); }
         for(JSONObject sample:samples) peakPss=Math.max(peakPss,sample.optInt("pss_kb"));
         JSONObject result=new JSONObject().put("operation",operation).put("wall_ms",SystemClock.elapsedRealtime()-started)
             .put("process_cpu_ms",android.os.Process.getElapsedCpuTime()-startedCpu)
             .put("cpu_percent_basis","one_core_100_percent").put("sampling_interval_ms",1000)
             .put("samples",new JSONArray(samples)).put("events",new JSONArray(events)).put("dropped_samples",droppedSamples)
-            .put("stage_totals_ms",totals).put("peak_pss_kb",peakPss);
+            .put("stage_totals_ms",totals).put("stage_stats",stageStats).put("peak_pss_kb",peakPss);
         if(finish) active=false;
         return result;
     }
     public String hud() { return hud; }
+    private static double percentile(List<Double> values,double q) { if(values.isEmpty()) return 0; double index=q*(values.size()-1); int low=(int)Math.floor(index), high=(int)Math.ceil(index); return values.get(low)+(values.get(high)-values.get(low))*(index-low); }
     private void sample() {
         try {
             long now=SystemClock.elapsedRealtime(),cpu=android.os.Process.getElapsedCpuTime();

@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.view.*;
 import android.widget.*;
 import com.arfind.lab.ar.*;
+import com.arfind.lab.vision.InferenceBenchmark;
 import com.google.ar.core.*;
 import org.json.*;
 import java.io.*;
@@ -49,6 +50,8 @@ public final class MainActivity extends Activity implements ExperimentController
     private JSONArray historyRecords=new JSONArray();
     private String selectedMap="";
     private int historyGeneration;
+    private ScrollView backendPage;
+    private TextView backendResults;
     @Override public void onCreate(Bundle state) {
         super.onCreate(state); getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setDecorFitsSystemWindows(false);
@@ -170,7 +173,8 @@ public final class MainActivity extends Activity implements ExperimentController
         menu.getMenu().add(0,1,0,"重启 AR 会话").setEnabled(latest!=null&&latest.idle());
         menu.getMenu().add(0,2,1,"托管 Cloud Anchor").setEnabled(latest!=null&&latest.idle()&&latest.canHost());
         menu.getMenu().add(0,3,2,"导出实验 ZIP").setEnabled(latest!=null&&latest.idle());
-        menu.getMenu().add(0,4,3,"设备与模型");
+        menu.getMenu().add(0,4,3,"推理后端");
+        menu.getMenu().add(0,5,4,"设备与模型");
         menu.setOnMenuItemClickListener(item->{
             if(item.getItemId()==1) cameraView.queueEvent(()->{
                 if(!controller.idle()) return; controller.resetSession();
@@ -180,7 +184,8 @@ public final class MainActivity extends Activity implements ExperimentController
             else if(item.getItemId()==2) new AlertDialog.Builder(this).setTitle("托管 Cloud Anchor").setMessage("将本次场景特征提交至 Google ARCore 服务，有效期 1 天。").setNegativeButton("取消",null).setPositiveButton("托管",(d,w)->cameraView.queueEvent(controller::hostCloud)).show();
             else if(item.getItemId()==3) {
                 Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ARfind-"+System.currentTimeMillis()+".zip"); startActivityForResult(intent,EXPORT_REQUEST);
-            } else showDevice(); return true;
+            } else if(item.getItemId()==4) showBackendPage();
+            else showDevice(); return true;
         }); menu.show();
     }
     private void showDevice() {
@@ -263,6 +268,35 @@ public final class MainActivity extends Activity implements ExperimentController
         });
     }
     public void message(String text) { runOnUiThread(()->{ if(!isFinishing()) Toast.makeText(this,text,Toast.LENGTH_LONG).show(); }); }
+    private void showBackendPage() {
+        if(backendPage!=null) { backendPage.setVisibility(View.VISIBLE); backendPage.bringToFront(); return; }
+        backendPage=new ScrollView(this); backendPage.setBackgroundColor(BACKGROUND);
+        LinearLayout content=new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL); content.setPadding(dp(16),dp(12),dp(16),dp(24)); backendPage.addView(content);
+        LinearLayout header=row(); header.addView(text("推理后端",20,TEXT),new LinearLayout.LayoutParams(0,dp(48),1));
+        header.addView(icon(android.R.drawable.ic_menu_close_clear_cancel,"关闭",()->backendPage.setVisibility(View.GONE)),new LinearLayout.LayoutParams(dp(48),dp(48))); content.addView(header);
+        var preferences=getSharedPreferences("arfind",MODE_PRIVATE);
+        TextView selection=text("默认配置 · 重启应用后生效",13,MUTED); content.addView(selection);
+        RadioGroup group=new RadioGroup(this); group.setOrientation(RadioGroup.VERTICAL);
+        String selected=preferences.getString("inference_configuration","qnn_gpu_fp32");
+        for(var config:InferenceBenchmark.configurations()) {
+            RadioButton option=new RadioButton(this); option.setId(View.generateViewId()); option.setText(config.id()); option.setTextColor(TEXT); option.setTextSize(14); option.setMinHeight(dp(44));
+            group.addView(option,new RadioGroup.LayoutParams(-1,-2)); option.setChecked(config.id().equals(selected));
+            option.setOnClickListener(v->{
+                boolean verified=config.id().equals("cpu_original")||config.id().equals("qnn_gpu_fp32");
+                try {
+                    JSONArray results=new JSONObject(preferences.getString("benchmark_json","{}")).optJSONArray("configurations");
+                    if(results!=null) for(int i=0;i<results.length();i++) { JSONObject result=results.getJSONObject(i); if(config.id().equals(result.optString("id"))) verified|=result.optBoolean("selection_verified"); }
+                } catch(JSONException ignored) {}
+                if(verified) { preferences.edit().putString("inference_configuration",config.id()).apply(); selection.setText("默认："+config.id()+" · 重启应用后生效"); }
+                else { group.clearCheck(); selection.setText(config.id()+" 尚未通过完整测试；默认配置保持 "+preferences.getString("inference_configuration","qnn_gpu_fp32")); }
+            });
+        }
+        content.addView(group);
+        content.addView(command("开始基准测试",()->{ backendResults.setText("正在准备样本"); cameraView.queueEvent(controller::benchmarkInference); }),new LinearLayout.LayoutParams(-1,dp(48)));
+        backendResults=text(preferences.getString("benchmark_report","暂无测试结果"),14,TEXT); backendResults.setTextIsSelectable(true); backendResults.setPadding(0,dp(16),0,0); content.addView(backendResults);
+        body.addView(backendPage,new FrameLayout.LayoutParams(-1,-1));
+    }
+    public void benchmarkResults(String value) { runOnUiThread(()->{ if(!isFinishing()&&backendResults!=null) backendResults.setText(value); }); }
     private TextView text(String value,int sp,int color) { TextView view=new TextView(this); view.setText(value); view.setTextSize(sp); view.setTextColor(color); view.setFontFeatureSettings("tnum"); view.setIncludeFontPadding(true); return view; }
     private LinearLayout row() { LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); row.setGravity(Gravity.CENTER_VERTICAL); return row; }
     private Button command(String title,Runnable action) { Button button=new Button(this); button.setText(title); button.setTextSize(14); button.setAllCaps(false); button.setTextColor(TEXT); button.setMinWidth(0); button.setMinimumWidth(0); button.setPadding(dp(6),0,dp(6),0); button.setOnClickListener(v->action.run()); return button; }

@@ -6,8 +6,11 @@ import java.util.function.Consumer;
 import org.opencv.core.*;
 import org.opencv.features2d.BFMatcher;
 
-public final class Localizer {
+public final class Localizer implements AutoCloseable {
     private final LightGlueEngine engine;
+    private final Map<MapData.Keyframe,Mat> descriptorCache=new IdentityHashMap<>();
+    private final Map<FeaturePair,List<LightGlueEngine.Match>> mappingMatches=new HashMap<>();
+    private String matchingMapId="";
     public Localizer(LightGlueEngine engine) { this.engine=engine; }
     public MapData refine(MapData source,List<Transform> updatedPoses,Consumer<ComputeProgress> progress) throws Exception {
         if(source.frames.size()!=updatedPoses.size()) throw new IllegalArgumentException("关键帧锚点数量不一致");
@@ -33,6 +36,7 @@ public final class Localizer {
         map.frames.add(frame); return frame;
     }
     private void matchNeighbors(MapData map,MapData.Keyframe frame,Consumer<ComputeProgress> progress) throws Exception {
+        if(!map.id.equals(matchingMapId)) { mappingMatches.clear(); matchingMapId=map.id; }
         // 使用不同长度的邻近基线，兼顾连续覆盖和较远场景的视差。
         Set<Integer> neighbors=new LinkedHashSet<>();
         for(int offset:new int[]{1,2,4}) if(map.frames.size()>=offset) neighbors.add(map.frames.size()-offset);
@@ -42,7 +46,9 @@ public final class Localizer {
             if(baseline>=0.06&&baseline<=3) {
                 long start=System.nanoTime();
                 progress.accept(new ComputeProgress("建图匹配 · 关键帧 "+(index+1),0,1,0,-1,-1,-1,-1,Double.NaN,Double.NaN));
-                List<LightGlueEngine.Match> matches=engine.match(previous.features,frame.features);
+                FeaturePair pair=new FeaturePair(previous.features,frame.features);
+                List<LightGlueEngine.Match> matches=mappingMatches.get(pair);
+                if(matches==null) { matches=List.copyOf(engine.match(previous.features,frame.features)); mappingMatches.put(pair,matches); }
                 Geometry.triangulate(previous,frame,matches);
                 progress.accept(new ComputeProgress("建图匹配 · 关键帧 "+(index+1),1,1,millis(start),Math.min(previous.features.keypoints.length,frame.features.keypoints.length),matches.size(),-1,-1,Double.NaN,Double.NaN));
             }
@@ -106,12 +112,15 @@ public final class Localizer {
         for(Candidate candidate:candidates) if(first.distance(candidate.solution.mapFromCamera)>0.10||first.rotationDegrees(candidate.solution.mapFromCamera)>5) return false;
         return true;
     }
-    private static List<MapData.Keyframe> rank(MapData map,Features query,java.util.function.BooleanSupplier cancelled) {
+    private List<MapData.Keyframe> rank(MapData map,Features query,java.util.function.BooleanSupplier cancelled) {
+        var iterator=descriptorCache.entrySet().iterator();
+        while(iterator.hasNext()) { var entry=iterator.next(); if(!map.frames.contains(entry.getKey())) { entry.getValue().release(); iterator.remove(); } }
         List<Ranked> ranked=new ArrayList<>(); Mat queryMat=descriptorMat(query); BFMatcher matcher=BFMatcher.create(Core.NORM_L2,false);
         try {
             for(MapData.Keyframe frame:map.frames) {
                 if(cancelled.getAsBoolean()) break;
-                Mat source=descriptorMat(frame.features); List<MatOfDMatch> pairs=new ArrayList<>(); double score=0;
+                Mat source=descriptorCache.get(frame); if(source==null) { source=descriptorMat(frame.features); descriptorCache.put(frame,source); }
+                List<MatOfDMatch> pairs=new ArrayList<>(); double score=0;
                 try {
                     if(query.keypoints.length>=2&&frame.features.keypoints.length>0) {
                         matcher.knnMatch(source,queryMat,pairs,2);
@@ -120,7 +129,7 @@ public final class Localizer {
                             if(matches.length==2&&matches[0].distance<0.85*matches[1].distance&&frame.points[matches[0].queryIdx]!=null) score+=1;
                         }
                     }
-                } finally { source.release(); for(MatOfDMatch pair:pairs) pair.release(); }
+                } finally { for(MatOfDMatch pair:pairs) pair.release(); }
                 ranked.add(new Ranked(frame,score));
             }
         } finally { queryMat.release(); matcher.clear(); }
@@ -134,4 +143,7 @@ public final class Localizer {
     private record Ranked(MapData.Keyframe frame,double score) {}
     private record Candidate(Geometry.Solution solution,MapData.Keyframe frame,List<LightGlueEngine.Match> matches) {}
     private record PointMatch(double[] point,float score) {}
+    private record FeaturePair(Features a,Features b) {}
+    public void clearDescriptorCache() { for(Mat matrix:descriptorCache.values()) matrix.release(); descriptorCache.clear(); mappingMatches.clear(); }
+    @Override public void close() { clearDescriptorCache(); }
 }

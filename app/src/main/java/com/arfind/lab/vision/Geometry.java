@@ -78,7 +78,12 @@ public final class Geometry {
             }
             Arrays.sort(errors); double rms=Math.sqrt(sum/n);
             if(!Double.isFinite(rms)||rms>2.5||errors[(int)Math.floor((n-1)*0.9)]>4.0) return null;
-            return new Solution(opticalFromMap.inverse().times(Transform.opticalFlip()),points.size(),n,rms,coverage);
+            double variance=Math.max(1e-8,rms*rms/Math.max(1,n));
+            double scale=Math.max(0.01,1.0/Math.max(0.03,coverage));
+            double[] covariance=new double[36];
+            for(int i=0;i<3;i++) covariance[i*6+i]=variance*scale;
+            for(int i=3;i<6;i++) covariance[i*6+i]=variance*scale*4.0;
+            return new Solution(opticalFromMap.inverse().times(Transform.opticalFlip()),points.size(),n,rms,coverage,covariance);
         } catch(CvException|IllegalArgumentException e) { return null; }
     }
     private static Mat projection(Transform pose) {
@@ -94,7 +99,10 @@ public final class Geometry {
         public final Transform mapFromCamera;
         public final int matches,inliers;
         public final double reprojectionRms,coverage;
-        public Solution(Transform pose,int matches,int inliers,double rms,double coverage) { mapFromCamera=pose; this.matches=matches; this.inliers=inliers; reprojectionRms=rms; this.coverage=coverage; }
+        public final double[] covariance6x6;
+        public Solution(Transform pose,int matches,int inliers,double rms,double coverage) { this(pose,matches,inliers,rms,coverage,identityCovariance()); }
+        public Solution(Transform pose,int matches,int inliers,double rms,double coverage,double[] covariance) { mapFromCamera=pose; this.matches=matches; this.inliers=inliers; reprojectionRms=rms; this.coverage=coverage; covariance6x6=covariance.clone(); }
+        private static double[] identityCovariance() { double[] c=new double[36]; for(int i=0;i<6;i++) c[i*6+i]=1; return c; }
     }
     private static final class Mats implements AutoCloseable {
         private final List<Mat> values=new ArrayList<>();

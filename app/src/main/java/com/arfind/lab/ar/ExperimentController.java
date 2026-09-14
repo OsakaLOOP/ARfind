@@ -16,11 +16,13 @@ import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import com.arfind.lab.vision.InferenceBenchmark;
+import java.util.Map;
 
 /** 会话与命令在 GL 线程串行执行；推理及文件操作在单独工作线程串行执行。 */
 public final class ExperimentController implements CameraRenderer.Listener {
-    public enum State { LOADING, IDLE, MAPPING, FINALIZING, CAPTURING, RESOLVING, PROCESSING, HOSTING, EXPORTING, CLOSED }
-    public interface Ui { void update(Snapshot snapshot); void message(String text); int rotation(); }
+    public enum State { LOADING, IDLE, MAPPING, FINALIZING, CAPTURING, RESOLVING, PROCESSING, HOSTING, EXPORTING, BENCHMARKING, CLOSED }
+    public interface Ui { void update(Snapshot snapshot); void message(String text); void benchmarkResults(String text); int rotation(); }
     public record Snapshot(String state,String detail,String metrics,String tracking,int keyframes,int points,
                            boolean ready,boolean idle,boolean mapping,boolean referenceAvailable,boolean cloudConfigured,
                            long remainingGapMs,float progress,boolean canReference,boolean canHost,
@@ -28,7 +30,9 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private final Context context;
     private final Ui ui;
     private final PerformanceMonitor performance;
-    private final ExecutorService worker=Executors.newSingleThreadExecutor(r->new Thread(r,"arfind-inference"));
+    /** 后台推理最多保留一个运行任务和一个待处理任务，避免建图时无界积压。 */
+    private final ThreadPoolExecutor worker=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
+        new ArrayBlockingQueue<>(1),r->new Thread(r,"arfind-inference"),new ThreadPoolExecutor.AbortPolicy());
     private final ExecutorService historyWorker=Executors.newSingleThreadExecutor(r->new Thread(r,"arfind-history"));
     private final ConcurrentLinkedQueue<Runnable> callbacks=new ConcurrentLinkedQueue<>();
     private final AtomicBoolean cancelled=new AtomicBoolean();
@@ -42,6 +46,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private int nextRoundIndex=1;
     private LightGlueEngine engine;
     private Localizer localizer;
+    private final AbsolutePoseProvider absolutePoseProvider=new AbsolutePoseProvider();
     private volatile ExperimentStore store;
     private State state=State.LOADING;
     private boolean ready,workerBusy,finishMap,cloudMode;
@@ -79,7 +84,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
                 store=new ExperimentStore(context); recoverTrials();
                 MapData loaded=store.loadMap(); JSONObject ref=loaded==null?null:store.latestSuccessfulRound(loaded.id);
                 JSONObject last=loaded==null?null:store.latestRound(loaded.id);
-                engine=new LightGlueEngine(context); localizer=new Localizer(engine);
+                engine=createConfiguredEngine(); localizer=new Localizer(engine);
                 post(()->{ map=loaded; reference=ref; nextRoundIndex=last==null?1:last.optInt("round_index",0)+1; refreshCounts(); ready=true; state=State.IDLE; detail=map==null?"可以开始建图":"地图已加载"; });
             } catch(Exception e) { post(()->{ state=State.IDLE; detail="初始化失败："+error(e); ui.message(detail); }); }
         });
@@ -97,6 +102,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
     public void attachSession(Session newSession) {
         session=newSession; sessionId=UUID.randomUUID().toString();
         detachComparisonAnchors(); resetTrackingDiagnostics();
+        absolutePoseProvider.resetArReference(Transform.identity());
         latestFrame=null; tracking="等待跟踪";
     }
     public Session session() { return session; }
@@ -144,7 +150,9 @@ public final class ExperimentController implements CameraRenderer.Listener {
     public void startMap() {
         if(!requireIdleTracking()) return;
         performance.begin("mapping"); resetProgress("等待关键帧");
-        detachOrigin(); detachComparisonAnchors(); resetTrackingDiagnostics(); reference=null; nextRoundIndex=1; map=new MapData(); map.sessionId=sessionId; map.createdWallMs=System.currentTimeMillis();
+        detachOrigin(); detachComparisonAnchors(); resetTrackingDiagnostics(); reference=null; nextRoundIndex=1;
+        if(localizer!=null) localizer.clearDescriptorCache();
+        map=new MapData(); map.sessionId=sessionId; map.createdWallMs=System.currentTimeMillis();
         origin=session.createAnchor(latestFrame.getCamera().getPose()); originSession=sessionId;
         keyframes=0; points=0; lastMapPose=null; lastMapSampleNs=0; finishMap=false; cancelled.set(false);
         operationStartNs=SystemClock.elapsedRealtimeNanos(); state=State.MAPPING; detail="建图采集中"; metrics="";
@@ -215,6 +223,8 @@ public final class ExperimentController implements CameraRenderer.Listener {
         if(lastFrameNs!=0&&timestamp>lastFrameNs) fps=0.9*fps+0.1*1e9/(timestamp-lastFrameNs);
         lastFrameNs=timestamp;
         Camera camera=frame.getCamera(); tracking=camera.getTrackingState().name();
+        if(camera.getTrackingState()==TrackingState.TRACKING)
+            absolutePoseProvider.submitArRelative(timestamp,FrameCapture.pose(camera.getPose()));
         if(lastTrackingTimestamp!=0&&timestamp>lastTrackingTimestamp) maxFrameGapNs=Math.max(maxFrameGapNs,timestamp-lastTrackingTimestamp);
         lastTrackingTimestamp=timestamp;
         arAnchorTracking=comparisonAnchor==null?"无参考":comparisonAnchor.getTrackingState().name();
@@ -298,8 +308,13 @@ public final class ExperimentController implements CameraRenderer.Listener {
     private void processSingle(MapData savedMap,Observation observation,Transform cloudPose,JSONObject previous,String id,JSONObject record) {
         long start=SystemClock.elapsedRealtime();
         try {
+            record.put("inference_configuration",engine.configuration().id()).put("inference_threads",engine.threads())
+                .put("extractor_backend",engine.configuration().extractor().name()).put("matcher_backend",engine.configuration().matcher().name());
             Geometry.Solution solution=cloudPose==null?localizer.locate(savedMap,observation,cancelled::get,this::onProgress):null;
             Transform pose=cloudPose!=null?cloudPose:solution==null?null:solution.mapFromCamera;
+            if(pose!=null) absolutePoseProvider.submitAbsolute(observation.timestampNs,pose,
+                solution==null?identityCovariance():solution.covariance6x6,
+                cloudPose==null?AbsolutePoseProvider.SOURCE_VISUAL:AbsolutePoseProvider.SOURCE_CLOUD,0);
             record.put("computation_ms",SystemClock.elapsedRealtime()-start);
             if(cancelled.get()) record.put("status","cancelled");
             else if(pose==null) record.put("status","localization_failed");
@@ -392,13 +407,46 @@ public final class ExperimentController implements CameraRenderer.Listener {
             consumer.accept(rows);
         });
     }
+    public void benchmarkInference() {
+        if (latestFrame==null || workerBusy || state!=State.IDLE || map==null) { ui.benchmarkResults("请在地图加载、相机跟踪稳定且任务空闲时测试"); return; }
+        try {
+            Observation sample=FrameCapture.copy(latestFrame); workerBusy=true; state=State.BENCHMARKING; detail="正在测试推理后端";
+            session.pause(); cameraPaused=true; latestFrame=null;
+            File folder=new File(store.root,"benchmarks/"+System.currentTimeMillis()); MapData savedMap=map;
+            worker.execute(()->{
+                try {
+                    localizer.close(); engine.close(); engine=null;
+                    JSONObject report=InferenceBenchmark.run(context,sample,savedMap,folder,status->ui.benchmarkResults(status));
+                    String text=InferenceBenchmark.format(report);
+                    context.getSharedPreferences("arfind",Context.MODE_PRIVATE).edit().putString("benchmark_report",text).putString("benchmark_json",report.toString()).apply();
+                    ui.benchmarkResults(text);
+                } catch(Exception e) { ui.benchmarkResults("推理基准失败："+error(e)); }
+                finally {
+                    try { if(!closed) { engine=createConfiguredEngine(); localizer=new Localizer(engine); } }
+                    catch(Exception e) { ready=false; ui.benchmarkResults("模型恢复失败："+error(e)); }
+                    post(()->{if(!closed) {workerBusy=false; state=State.IDLE; detail="基准结束，相机已暂停";}});
+                }
+            });
+        } catch(Exception e) { workerBusy=false; state=State.IDLE; ui.benchmarkResults("样本采集失败："+error(e)); }
+    }
+    private LightGlueEngine createConfiguredEngine() throws Exception {
+        var preferences=context.getSharedPreferences("arfind",Context.MODE_PRIVATE);
+        String legacy=preferences.getString("inference_backend","CPU");
+        String id=preferences.getString("inference_configuration","qnn_gpu_fp32");
+        try { return new LightGlueEngine(context,InferenceBenchmark.configuration(id),640,480,512,512,null); }
+        catch(Exception e) {
+            android.util.Log.e("ARfind","所选推理配置初始化失败，采用 CPU",e);
+            preferences.edit().putString("inference_configuration","cpu_original").apply();
+            return new LightGlueEngine(context);
+        }
+    }
     public void close() {
         abort("interrupted_destroy"); closed=true; state=State.CLOSED; cancelled.set(true);
         performance.close();
         historyWorker.shutdown();
         detachOrigin(); detachComparisonAnchors(); cancelResolve(); if(hosting!=null) hosting.cancel();
         if(session!=null) { session.close(); session=null; }
-        worker.execute(()->{ if(engine!=null) try { engine.close(); } catch(Exception ignored) {} }); worker.shutdown();
+        worker.execute(()->{ if(localizer!=null) localizer.close(); if(engine!=null) try { engine.close(); } catch(Exception ignored) {} }); worker.shutdown();
     }
     private void detachKeyframeAnchors() { for(Anchor anchor:keyframeAnchors) anchor.detach(); keyframeAnchors.clear(); }
     private void detachPendingComparisonAnchor() { if(pendingComparisonAnchor!=null) pendingComparisonAnchor.detach(); pendingComparisonAnchor=null; }
@@ -471,6 +519,7 @@ public final class ExperimentController implements CameraRenderer.Listener {
         return new JSONObject().put("source","lightglue_pnp").put("correspondences_3d_2d",solution.matches).put("inliers",solution.inliers)
             .put("inlier_ratio",(double)solution.inliers/solution.matches).put("reprojection_rms_px",solution.reprojectionRms).put("coverage",solution.coverage);
     }
+    private static double[] identityCovariance() { double[] c=new double[36]; for(int i=0;i<6;i++) c[i*6+i]=1; return c; }
     @Override public void failure(Exception e) {
         String message=error(e);
         if(!message.equals(detail)) android.util.Log.e("ARfind","状态 "+state+"，会话 "+sessionId,e);
