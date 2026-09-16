@@ -1,3 +1,4 @@
+# 构建、环境与私密配置
 .gradle/
 .tooling/
 .download/
@@ -8,23 +9,36 @@ local.properties
 secrets.properties
 *.jks
 *.keystore
-app/src/main/assets/models/*.onnx
-artifacts/*.apk
-artifacts/*.zip
-artifacts/**/*.png
-artifacts/**/*.jpg
-artifacts/**/*.jpeg
-artifacts/**/*.webp
-artifacts/**/*.tar
-artifacts/**/*.log
-artifacts/**/diagnostic*/
-artifacts/**/inference-investigation*/
-artifacts/**/arcore-audit*/
-artifacts/**/arcore-investigation*/
-artifacts/**/arcore-sync*/
-research/cache/
 .idea/
 *.iml
 **/__pycache__/
 *.pyc
 .tmp-diagnostic/
+
+# 二进制权重模型
+app/src/main/assets/models/*.onnx
+
+# 产物与归档数据
+**/artifacts/
+artifacts/
+**/research/cache/
+
+# 非源代码日志、压缩包与多媒体数据
+*.log
+*.tar
+*.zip
+*.gz
+*.rar
+*.7z
+*.mp4
+*.gray
+*.bin
+
+# 图片（排除测试资产）
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+!**/androidTest/assets/*
+

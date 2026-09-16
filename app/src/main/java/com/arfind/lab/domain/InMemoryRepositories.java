@@ -1,0 +1,6 @@
+package com.arfind.lab.domain;
+import java.util.*; import java.util.stream.Collectors;
+public final class InMemoryRepositories {
+    public static final class Locations implements LocationRepository { private final Map<String,Location> data=new LinkedHashMap<>(); public synchronized List<Location> list(){return List.copyOf(data.values());} public synchronized Optional<Location> get(String id){return Optional.ofNullable(data.get(id));} public synchronized void save(Location l){if(l==null)throw new NullPointerException("location");data.put(l.id,l);} public synchronized void archive(String id){Location l=data.get(id); if(l!=null)data.put(id,new Location(l.id,l.name,l.coverImageUri,l.metadata,l.createdAt,System.currentTimeMillis(),l.mapId,l.mapFromLocation,l.covariance6x6,l.coordinateVersion,l.poseSource,l.poseConfidence,Location.Status.ARCHIVED));} }
+    public static final class Items implements ItemRepository { private final Map<String,Item> data=new LinkedHashMap<>(); public synchronized List<Item> list(){return new ArrayList<>(data.values());} public synchronized List<Item> forLocation(String id){return data.values().stream().filter(i->Objects.equals(id,i.locationId())).collect(Collectors.toList());} public synchronized void save(Item i){if(i==null)throw new NullPointerException("item");data.put(i.id(),i);} }
+}
