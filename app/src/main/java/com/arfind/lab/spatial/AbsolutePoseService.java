@@ -5,11 +5,22 @@ import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
+/**
+ * 绝对空间位姿服务：
+ * - 时间对齐与 SE(3) 切空间信息矩阵多源融合；
+ * - 连续一致离群自愈机制（防止误锁或大幅漂移导致永久拒收）；
+ * - 按运动位移/转角与置信度驱动自适应视觉校验，兼顾 60fps 流畅度与低功耗。
+ */
 public final class AbsolutePoseService {
     public static final int ARCORE = 1, VISUAL = 2, CLOUD = 4;
+
+    public enum SignalLevel { NONE, SEARCHING, GOOD, EXCELLENT }
+
     private static final long MAX_INTERP_GAP_NS = 500_000_000L;
     private static final long MAX_NEAREST_GAP_NS = 250_000_000L;
     private static final long STALE_OBSERVATION_NS = 10_000_000_000L;
+    private static final long OUTLIER_RECOVERY_WINDOW_NS = 5_000_000_000L;
+    private static final long STEADY_REFRESH_INTERVAL_NS = 4_000_000_000L;
 
     public record Snapshot(long timestampNs, double[] mapFromCamera, double[] covariance6x6,
                            int sourceMask, double confidence, long referenceVersion,
@@ -30,6 +41,9 @@ public final class AbsolutePoseService {
     private String mapId;
     private long version = 1L, lastAbsolute;
     private Transform mapFromWorld;
+    private Transform lastAbsoluteWorldPose;
+    private Transform pendingOutlierAlignment;
+    private long pendingOutlierNs;
     private double[] covariance = diagonal(0.01);
     private int source;
 
@@ -49,9 +63,35 @@ public final class AbsolutePoseService {
     public synchronized String selectedMapId() { return mapId; }
     public synchronized long selectedVersion() { return version; }
 
+    public synchronized SignalLevel signalLevel() {
+        if (!running || mapId == null) return SignalLevel.NONE;
+        if (latest == null) return SignalLevel.SEARCHING;
+        if (latest.confidence() >= 0.80) return SignalLevel.EXCELLENT;
+        if (latest.confidence() >= 0.50) return SignalLevel.GOOD;
+        return SignalLevel.SEARCHING;
+    }
+
+    /**
+     * 自适应视觉校验判定：未定位时立即请求；已定位稳态下仅在移动 ≥ 0.6m、转向 ≥ 25°、
+     * 置信度衰减或超过 4 秒时才触发轻量视觉校正，避免无效高频推理造成卡顿发热。
+     */
+    public synchronized boolean needsVisualRefresh(long nowNs, Transform currentWorldPose) {
+        if (!running || mapFromWorld == null || latest == null) return true;
+        if (latest.confidence() < 0.72) return true;
+        if (lastAbsolute == 0 || (nowNs - lastAbsolute) >= STEADY_REFRESH_INTERVAL_NS) return true;
+        if (lastAbsoluteWorldPose != null && currentWorldPose != null) {
+            if (lastAbsoluteWorldPose.distance(currentWorldPose) >= 0.60
+                    || lastAbsoluteWorldPose.rotationDegrees(currentWorldPose) >= 25.0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public synchronized void setWorldReference(double[] transform, int sourceMask) {
         mapFromWorld = new Transform(transform);
         source = sourceMask;
+        pendingOutlierAlignment = null;
     }
 
     public synchronized void submitArFrame(long timestampNs, double[] pose) {
@@ -67,7 +107,8 @@ public final class AbsolutePoseService {
     }
 
     /**
-     * 提交来自视觉地图或 Cloud Anchor 的绝对观测，结合时间戳在 worldHistory 中对齐并执行马氏门控与信息融合。
+     * 提交来自视觉地图或云锚点的绝对观测，结合时间戳在 worldHistory 中对齐并执行马氏门控与信息融合；
+     * 若连续两次观测均偏离旧参考但彼此空间一致，自动触发重锚定自愈。
      */
     public synchronized boolean submitAbsoluteObservation(long timestampNs, double[] pose, double[] uncertainty,
                                                           int sourceMask, double innovation) {
@@ -97,12 +138,28 @@ public final class AbsolutePoseService {
             }
             boolean isStale = lastAbsolute > 0 && (timestampNs - lastAbsolute) > STALE_OBSERVATION_NS;
             if (!isStale && effectiveInnovation > 16.0) {
-                return false;
-            }
-            if (isStale) {
+                // 连续一致离群自愈：若连续两次观测在 5 秒内彼此一致（< 0.25m 且 < 10°），认为旧参考已漂移并自动重锚定
+                if (pendingOutlierAlignment != null
+                        && (timestampNs - pendingOutlierNs) <= OUTLIER_RECOVERY_WINDOW_NS
+                        && pendingOutlierAlignment.distance(candidateAlignment) < 0.25
+                        && pendingOutlierAlignment.rotationDegrees(candidateAlignment) < 10.0) {
+                    mapFromWorld = candidateAlignment;
+                    covariance = checked;
+                    source = sourceMask;
+                    pendingOutlierAlignment = null;
+                    effectiveInnovation = 0.0;
+                } else {
+                    pendingOutlierAlignment = candidateAlignment;
+                    pendingOutlierNs = timestampNs;
+                    return false;
+                }
+            } else if (isStale) {
                 mapFromWorld = candidateAlignment;
                 covariance = checked;
+                pendingOutlierAlignment = null;
+                source = source | sourceMask;
             } else {
+                pendingOutlierAlignment = null;
                 List<SE3Fusion.CandidatePose> pair = List.of(
                         new SE3Fusion.CandidatePose(candidateAlignment, checked, 1),
                         new SE3Fusion.CandidatePose(mapFromWorld, priorCov, 1));
@@ -114,16 +171,18 @@ public final class AbsolutePoseService {
                     mapFromWorld = candidateAlignment;
                     covariance = checked;
                 }
+                source = source | sourceMask;
             }
-            source = source | sourceMask;
         } else {
             if (effectiveInnovation > 16.0) return false;
             mapFromWorld = candidateAlignment;
             covariance = checked;
             source = sourceMask;
+            pendingOutlierAlignment = null;
         }
 
         lastAbsolute = timestampNs;
+        lastAbsoluteWorldPose = world;
         var newest = worldHistory.lastEntry();
         long outputTimestamp = newest == null ? timestampNs : newest.getKey();
         Transform outputWorld = newest == null ? Transform.identity() : newest.getValue();
@@ -135,9 +194,7 @@ public final class AbsolutePoseService {
 
     public synchronized Snapshot latest() { return latest; }
 
-    /**
-     * 按时间戳查询地图坐标快照：支持前后帧 SE(3) 插值时间对齐，超出插值窗回退至最近有效帧。
-     */
+    /** 按时间戳查询地图坐标快照：支持前后帧 SE(3) 插值时间对齐，超出插值窗回退至最近有效帧。 */
     public synchronized Snapshot at(long timestampNs) {
         Snapshot exact = history.get(timestampNs);
         if (exact != null) return exact;
@@ -206,6 +263,9 @@ public final class AbsolutePoseService {
         latest = null;
         mapFromWorld = null;
         lastAbsolute = 0;
+        lastAbsoluteWorldPose = null;
+        pendingOutlierAlignment = null;
+        pendingOutlierNs = 0;
         source = 0;
         covariance = diagonal(0.01);
         worldHistory.clear();
