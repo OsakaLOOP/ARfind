@@ -7,7 +7,9 @@ import java.util.function.Consumer;
 
 /**
  * 绝对空间位姿服务：
- * - 时间对齐与 SE(3) 切空间信息矩阵多源融合；
+ * - 原生数组环形缓冲（零 Long 装箱、零 TreeMap 节点分配、O(1) 写入与 O(log N) 二分检索）；
+ * - 内部 Snapshot 零冗余 clone 构造（对外仍保持防御性拷贝语义不变）；
+ * - 单步 SE(3) 时间对齐与切空间信息矩阵多源融合（消除重复对数映射与协方差求逆）；
  * - 连续一致离群自愈机制（防止误锁或大幅漂移导致永久拒收）；
  * - 按运动位移/转角与置信度驱动自适应视觉校验，兼顾 60fps 流畅度与低功耗。
  */
@@ -18,24 +20,80 @@ public final class AbsolutePoseService {
 
     private static final long MAX_INTERP_GAP_NS = 500_000_000L;
     private static final long MAX_NEAREST_GAP_NS = 250_000_000L;
+    private static final long WORLD_RETENTION_NS = 30_000_000_000L;
     private static final long STALE_OBSERVATION_NS = 10_000_000_000L;
     private static final long OUTLIER_RECOVERY_WINDOW_NS = 5_000_000_000L;
     private static final long STEADY_REFRESH_INTERVAL_NS = 4_000_000_000L;
+    private static final double REFRESH_DIST_SQ = 0.60 * 0.60;
+    private static final double OUTLIER_DIST_SQ = 0.25 * 0.25;
 
-    public record Snapshot(long timestampNs, double[] mapFromCamera, double[] covariance6x6,
-                           int sourceMask, double confidence, long referenceVersion,
-                           double innovation, String status, String mapId) {
-        public Snapshot {
-            mapFromCamera = mapFromCamera.clone();
-            covariance6x6 = covariance6x6.clone();
+    private static final int WORLD_CAP = 2048;
+    private static final int WORLD_MASK = WORLD_CAP - 1;
+    private static final int HISTORY_CAP = 600;
+
+    /**
+     * 位姿快照（与原 record 完全保持一致的 API 与对外防御性拷贝语义，但内部发布免除双倍数组 clone）。
+     */
+    public static final class Snapshot {
+        private final long timestampNs;
+        final double[] mapFromCamera;
+        final double[] covariance6x6;
+        private final int sourceMask;
+        private final double confidence;
+        private final long referenceVersion;
+        private final double innovation;
+        private final String status;
+        private final String mapId;
+
+        public Snapshot(long timestampNs, double[] mapFromCamera, double[] covariance6x6,
+                        int sourceMask, double confidence, long referenceVersion,
+                        double innovation, String status, String mapId) {
+            this(true, timestampNs, mapFromCamera.clone(), covariance6x6.clone(),
+                    sourceMask, confidence, referenceVersion, innovation, status, mapId);
         }
-        @Override public double[] mapFromCamera() { return mapFromCamera.clone(); }
-        @Override public double[] covariance6x6() { return covariance6x6.clone(); }
+
+        private Snapshot(boolean trusted, long timestampNs, double[] mapFromCamera, double[] covariance6x6,
+                         int sourceMask, double confidence, long referenceVersion,
+                         double innovation, String status, String mapId) {
+            this.timestampNs = timestampNs;
+            this.mapFromCamera = mapFromCamera;
+            this.covariance6x6 = covariance6x6;
+            this.sourceMask = sourceMask;
+            this.confidence = confidence;
+            this.referenceVersion = referenceVersion;
+            this.innovation = innovation;
+            this.status = status;
+            this.mapId = mapId;
+        }
+
+        static Snapshot ofTrusted(long timestampNs, double[] mapFromCamera, double[] covariance6x6,
+                                  int sourceMask, double confidence, long referenceVersion,
+                                  double innovation, String status, String mapId) {
+            return new Snapshot(true, timestampNs, mapFromCamera, covariance6x6,
+                    sourceMask, confidence, referenceVersion, innovation, status, mapId);
+        }
+
+        public long timestampNs() { return timestampNs; }
+        public double[] mapFromCamera() { return mapFromCamera.clone(); }
+        public double[] covariance6x6() { return covariance6x6.clone(); }
+        public int sourceMask() { return sourceMask; }
+        public double confidence() { return confidence; }
+        public long referenceVersion() { return referenceVersion; }
+        public double innovation() { return innovation; }
+        public String status() { return status; }
+        public String mapId() { return mapId; }
     }
 
-    private final NavigableMap<Long, Transform> worldHistory = new TreeMap<>();
-    private final NavigableMap<Long, Snapshot> history = new TreeMap<>();
+    private final long[] worldTs = new long[WORLD_CAP];
+    private final Transform[] worldPoses = new Transform[WORLD_CAP];
+    private int worldHead, worldSize;
+
+    private final long[] histTs = new long[HISTORY_CAP];
+    private final Snapshot[] histSnaps = new Snapshot[HISTORY_CAP];
+    private int histHead, histSize;
+
     private final List<Consumer<Snapshot>> listeners = new CopyOnWriteArrayList<>();
+    private final double[] xiScratch = new double[6];
     private Snapshot latest;
     private boolean running;
     private String mapId;
@@ -71,17 +129,13 @@ public final class AbsolutePoseService {
         return SignalLevel.SEARCHING;
     }
 
-    /**
-     * 自适应视觉校验判定：未定位时立即请求；已定位稳态下仅在移动 ≥ 0.6m、转向 ≥ 25°、
-     * 置信度衰减或超过 4 秒时才触发轻量视觉校正，避免无效高频推理造成卡顿发热。
-     */
     public synchronized boolean needsVisualRefresh(long nowNs, Transform currentWorldPose) {
         if (!running || mapFromWorld == null || latest == null) return true;
         if (latest.confidence() < 0.72) return true;
         if (lastAbsolute == 0 || (nowNs - lastAbsolute) >= STEADY_REFRESH_INTERVAL_NS) return true;
         if (lastAbsoluteWorldPose != null && currentWorldPose != null) {
-            if (lastAbsoluteWorldPose.distance(currentWorldPose) >= 0.60
-                    || lastAbsoluteWorldPose.rotationDegrees(currentWorldPose) >= 25.0) {
+            if (lastAbsoluteWorldPose.distanceSquared(currentWorldPose) >= REFRESH_DIST_SQ
+                    || !lastAbsoluteWorldPose.isRotationLessThanDegrees(currentWorldPose, 25.0)) {
                 return true;
             }
         }
@@ -96,20 +150,20 @@ public final class AbsolutePoseService {
 
     public synchronized void submitArFrame(long timestampNs, double[] pose) {
         if (!running) return;
+        if (worldSize > 0) {
+            int lastIdx = (worldHead + worldSize - 1) & WORLD_MASK;
+            if (timestampNs <= worldTs[lastIdx]) return;
+        }
         Transform world = new Transform(pose);
-        if (!worldHistory.isEmpty() && timestampNs <= worldHistory.lastKey()) return;
-        worldHistory.put(timestampNs, world);
-        worldHistory.headMap(timestampNs - 30_000_000_000L, false).clear();
+        appendWorld(timestampNs, world);
         if (mapFromWorld == null || mapId == null) return;
-        double age = lastAbsolute == 0 ? 0 : Math.max(0, (timestampNs - lastAbsolute) / 1e9);
-        publish(new Snapshot(timestampNs, mapFromWorld.times(world).m, inflateCovariance(covariance, age),
-                source | ARCORE, Math.max(0.2, 0.95 - age * 0.015), version, 0, "TRACKING", mapId));
+        double age = lastAbsolute == 0 ? 0.0 : Math.max(0.0, (timestampNs - lastAbsolute) * 1e-9);
+        double[] currentPose = Transform.timesRaw(mapFromWorld.m, world.m);
+        double[] inflated = age == 0.0 ? covariance : inflateCovariance(covariance, age);
+        publish(Snapshot.ofTrusted(timestampNs, currentPose, inflated,
+                source | ARCORE, Math.max(0.2, 0.95 - age * 0.015), version, 0.0, "TRACKING", mapId));
     }
 
-    /**
-     * 提交来自视觉地图或云锚点的绝对观测，结合时间戳在 worldHistory 中对齐并执行马氏门控与信息融合；
-     * 若连续两次观测均偏离旧参考但彼此空间一致，自动触发重锚定自愈。
-     */
     public synchronized boolean submitAbsoluteObservation(long timestampNs, double[] pose, double[] uncertainty,
                                                           int sourceMask, double innovation) {
         if (!running || timestampNs < lastAbsolute) return false;
@@ -118,31 +172,36 @@ public final class AbsolutePoseService {
         Transform world = worldPoseAt(timestampNs);
         if (world == null) return false;
 
-        double[] checked = uncertainty == null ? diagonal(0.01) : uncertainty.clone();
-        if (checked.length != 36) throw new IllegalArgumentException("协方差必须为 6x6");
-        for (double v : checked) if (!Double.isFinite(v)) throw new IllegalArgumentException("协方差包含无效数值");
+        double[] checked;
+        if (uncertainty == null) {
+            checked = diagonal(0.01);
+        } else {
+            if (uncertainty.length != 36) throw new IllegalArgumentException("协方差必须为 6x6");
+            for (int i = 0; i < 36; i++) {
+                if (!Double.isFinite(uncertainty[i])) throw new IllegalArgumentException("协方差包含无效数值");
+            }
+            checked = uncertainty.clone();
+        }
         if (!Double.isFinite(innovation)) return false;
 
-        Transform candidateAlignment = absolute.times(world.inverse());
+        Transform candidateAlignment = absolute.timesInverse(world);
         double effectiveInnovation = innovation;
 
         if (mapFromWorld != null) {
-            double ageSec = lastAbsolute == 0 ? 0 : Math.max(0, (timestampNs - lastAbsolute) / 1e9);
-            double[] priorCov = inflateCovariance(covariance, ageSec);
+            double ageSec = lastAbsolute == 0 ? 0.0 : Math.max(0.0, (timestampNs - lastAbsolute) * 1e-9);
+            double[] priorCov = ageSec == 0.0 ? covariance : inflateCovariance(covariance, ageSec);
             Transform predicted = mapFromWorld.times(world);
-            double[] xi = SE3Fusion.log(predicted.inverse().times(absolute));
-            double[] covSum = SE3Fusion.add6x6(priorCov, checked);
-            double computedD2 = SE3Fusion.mahalanobisDistSq(xi, SE3Fusion.invert6x6(covSum));
-            if (effectiveInnovation <= 0) {
+            SE3Fusion.logRelativeInto(predicted, absolute, xiScratch);
+            double computedD2 = SE3Fusion.mahalanobisDistSqSum(xiScratch, priorCov, checked);
+            if (effectiveInnovation <= 0.0) {
                 effectiveInnovation = computedD2;
             }
             boolean isStale = lastAbsolute > 0 && (timestampNs - lastAbsolute) > STALE_OBSERVATION_NS;
             if (!isStale && effectiveInnovation > 16.0) {
-                // 连续一致离群自愈：若连续两次观测在 5 秒内彼此一致（< 0.25m 且 < 10°），认为旧参考已漂移并自动重锚定
                 if (pendingOutlierAlignment != null
                         && (timestampNs - pendingOutlierNs) <= OUTLIER_RECOVERY_WINDOW_NS
-                        && pendingOutlierAlignment.distance(candidateAlignment) < 0.25
-                        && pendingOutlierAlignment.rotationDegrees(candidateAlignment) < 10.0) {
+                        && pendingOutlierAlignment.distanceSquared(candidateAlignment) < OUTLIER_DIST_SQ
+                        && pendingOutlierAlignment.isRotationLessThanDegrees(candidateAlignment, 10.0)) {
                     mapFromWorld = candidateAlignment;
                     covariance = checked;
                     source = sourceMask;
@@ -160,10 +219,8 @@ public final class AbsolutePoseService {
                 source = source | sourceMask;
             } else {
                 pendingOutlierAlignment = null;
-                List<SE3Fusion.CandidatePose> pair = List.of(
-                        new SE3Fusion.CandidatePose(candidateAlignment, checked, 1),
-                        new SE3Fusion.CandidatePose(mapFromWorld, priorCov, 1));
-                SE3Fusion.FusionResult fused = SE3Fusion.fuse(pair, 16.0);
+                SE3Fusion.FusionResult fused = SE3Fusion.fusePair(
+                        candidateAlignment, checked, mapFromWorld, priorCov, 16.0);
                 if (fused != null && fused.contributingCount() >= 2) {
                     mapFromWorld = fused.pose();
                     covariance = fused.covariance6x6();
@@ -183,39 +240,55 @@ public final class AbsolutePoseService {
 
         lastAbsolute = timestampNs;
         lastAbsoluteWorldPose = world;
-        var newest = worldHistory.lastEntry();
-        long outputTimestamp = newest == null ? timestampNs : newest.getKey();
-        Transform outputWorld = newest == null ? Transform.identity() : newest.getValue();
+        long outputTimestamp;
+        double[] outputPose;
+        if (worldSize == 0) {
+            outputTimestamp = timestampNs;
+            outputPose = mapFromWorld.m;
+        } else {
+            int lastIdx = (worldHead + worldSize - 1) & WORLD_MASK;
+            outputTimestamp = worldTs[lastIdx];
+            outputPose = Transform.timesRaw(mapFromWorld.m, worldPoses[lastIdx].m);
+        }
         double confidence = Math.max(0.5, Math.min(0.99, 0.96 - Math.min(0.35, effectiveInnovation * 0.02)));
-        publish(new Snapshot(outputTimestamp, mapFromWorld.times(outputWorld).m, covariance,
+        publish(Snapshot.ofTrusted(outputTimestamp, outputPose, covariance,
                 source | ARCORE, confidence, version, effectiveInnovation, "LOCALIZED", mapId));
         return true;
     }
 
     public synchronized Snapshot latest() { return latest; }
 
-    /** 按时间戳查询地图坐标快照：支持前后帧 SE(3) 插值时间对齐，超出插值窗回退至最近有效帧。 */
     public synchronized Snapshot at(long timestampNs) {
-        Snapshot exact = history.get(timestampNs);
-        if (exact != null) return exact;
-        var floor = history.floorEntry(timestampNs);
-        var ceil = history.ceilingEntry(timestampNs);
-        if (floor != null && ceil != null) {
-            long span = ceil.getKey() - floor.getKey();
+        if (histSize == 0) return null;
+        int lo = 0, hi = histSize - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            int idx = (histHead + mid) % HISTORY_CAP;
+            long t = histTs[idx];
+            if (t == timestampNs) return histSnaps[idx];
+            if (t < timestampNs) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        if (hi < 0) return null;
+        Snapshot floorSnap = histSnaps[(histHead + hi) % HISTORY_CAP];
+        long floorT = histTs[(histHead + hi) % HISTORY_CAP];
+        if (lo < histSize) {
+            Snapshot ceilSnap = histSnaps[(histHead + lo) % HISTORY_CAP];
+            long ceilT = histTs[(histHead + lo) % HISTORY_CAP];
+            long span = ceilT - floorT;
             if (span > 0 && span <= MAX_INTERP_GAP_NS
-                    && Objects.equals(floor.getValue().mapId(), ceil.getValue().mapId())
-                    && floor.getValue().referenceVersion() == ceil.getValue().referenceVersion()) {
-                double alpha = (double) (timestampNs - floor.getKey()) / span;
+                    && Objects.equals(floorSnap.mapId, ceilSnap.mapId)
+                    && floorSnap.referenceVersion == ceilSnap.referenceVersion) {
+                double alpha = (double) (timestampNs - floorT) / span;
                 Transform interp = Transform.interpolate(
-                        new Transform(floor.getValue().mapFromCamera()),
-                        new Transform(ceil.getValue().mapFromCamera()), alpha);
-                Snapshot base = floor.getValue();
-                return new Snapshot(timestampNs, interp.m, base.covariance6x6(),
-                        base.sourceMask(), base.confidence(), base.referenceVersion(),
-                        base.innovation(), base.status(), base.mapId());
+                        Transform.ofTrusted(floorSnap.mapFromCamera),
+                        Transform.ofTrusted(ceilSnap.mapFromCamera), alpha);
+                return Snapshot.ofTrusted(timestampNs, interp.m, floorSnap.covariance6x6,
+                        floorSnap.sourceMask, floorSnap.confidence, floorSnap.referenceVersion,
+                        floorSnap.innovation, floorSnap.status, floorSnap.mapId);
             }
         }
-        return floor == null ? null : floor.getValue();
+        return floorSnap;
     }
 
     public void subscribe(Consumer<Snapshot> listener) {
@@ -226,37 +299,77 @@ public final class AbsolutePoseService {
 
     public void unsubscribe(Consumer<Snapshot> listener) { listeners.remove(listener); }
     public synchronized void resetReference() { clearReference(); }
-    public synchronized void trackingLost() { latest = null; history.clear(); }
+    public synchronized void trackingLost() { latest = null; clearHistory(); }
+
+    private void appendWorld(long timestampNs, Transform pose) {
+        if (worldSize == WORLD_CAP) {
+            worldPoses[worldHead] = null;
+            worldHead = (worldHead + 1) & WORLD_MASK;
+            worldSize--;
+        }
+        int tail = (worldHead + worldSize) & WORLD_MASK;
+        worldTs[tail] = timestampNs;
+        worldPoses[tail] = pose;
+        worldSize++;
+
+        long cutoff = timestampNs - WORLD_RETENTION_NS;
+        while (worldSize > 1 && worldTs[worldHead] < cutoff) {
+            worldPoses[worldHead] = null;
+            worldHead = (worldHead + 1) & WORLD_MASK;
+            worldSize--;
+        }
+    }
 
     private Transform worldPoseAt(long timestampNs) {
-        if (worldHistory.isEmpty()) return Transform.identity();
-        Transform exact = worldHistory.get(timestampNs);
-        if (exact != null) return exact;
-        var floor = worldHistory.floorEntry(timestampNs);
-        var ceil = worldHistory.ceilingEntry(timestampNs);
-        if (floor != null && ceil != null) {
-            long span = ceil.getKey() - floor.getKey();
+        if (worldSize == 0) return Transform.identity();
+        int lo = 0, hi = worldSize - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            int idx = (worldHead + mid) & WORLD_MASK;
+            long t = worldTs[idx];
+            if (t == timestampNs) return worldPoses[idx];
+            if (t < timestampNs) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        if (hi >= 0 && lo < worldSize) {
+            int fIdx = (worldHead + hi) & WORLD_MASK;
+            int cIdx = (worldHead + lo) & WORLD_MASK;
+            long span = worldTs[cIdx] - worldTs[fIdx];
             if (span > 0 && span <= MAX_INTERP_GAP_NS) {
-                double alpha = (double) (timestampNs - floor.getKey()) / span;
-                return Transform.interpolate(floor.getValue(), ceil.getValue(), alpha);
+                double alpha = (double) (timestampNs - worldTs[fIdx]) / span;
+                return Transform.interpolate(worldPoses[fIdx], worldPoses[cIdx], alpha);
             }
         }
-        if (floor != null && Math.abs(timestampNs - floor.getKey()) <= MAX_NEAREST_GAP_NS) {
-            return floor.getValue();
+        if (hi >= 0) {
+            int fIdx = (worldHead + hi) & WORLD_MASK;
+            if (Math.abs(timestampNs - worldTs[fIdx]) <= MAX_NEAREST_GAP_NS) {
+                return worldPoses[fIdx];
+            }
         }
-        if (ceil != null && Math.abs(ceil.getKey() - timestampNs) <= MAX_NEAREST_GAP_NS) {
-            return ceil.getValue();
+        if (lo < worldSize) {
+            int cIdx = (worldHead + lo) & WORLD_MASK;
+            if (Math.abs(worldTs[cIdx] - timestampNs) <= MAX_NEAREST_GAP_NS) {
+                return worldPoses[cIdx];
+            }
         }
         return null;
     }
 
     private static double[] inflateCovariance(double[] base, double ageSeconds) {
         double[] out = base.clone();
-        double driftTrans = ageSeconds * 0.0004;
-        double driftRot = ageSeconds * 0.0001;
-        out[0] += driftTrans; out[7] += driftTrans; out[14] += driftTrans;
-        out[21] += driftRot; out[28] += driftRot; out[35] += driftRot;
+        if (ageSeconds > 0.0) {
+            double driftTrans = ageSeconds * 0.0004;
+            double driftRot = ageSeconds * 0.0001;
+            out[0] += driftTrans; out[7] += driftTrans; out[14] += driftTrans;
+            out[21] += driftRot; out[28] += driftRot; out[35] += driftRot;
+        }
         return out;
+    }
+
+    private void clearHistory() {
+        Arrays.fill(histSnaps, null);
+        histHead = 0;
+        histSize = 0;
     }
 
     private void clearReference() {
@@ -268,20 +381,51 @@ public final class AbsolutePoseService {
         pendingOutlierNs = 0;
         source = 0;
         covariance = diagonal(0.01);
-        worldHistory.clear();
-        history.clear();
+        Arrays.fill(worldPoses, null);
+        worldHead = 0;
+        worldSize = 0;
+        clearHistory();
     }
 
     private void publish(Snapshot value) {
         latest = value;
-        history.put(value.timestampNs(), value);
-        while (history.size() > 600) history.pollFirstEntry();
-        for (Consumer<Snapshot> listener : listeners) listener.accept(value);
+        long ts = value.timestampNs;
+        if (histSize > 0) {
+            int lastIdx = (histHead + histSize - 1) % HISTORY_CAP;
+            if (histTs[lastIdx] == ts) {
+                histSnaps[lastIdx] = value;
+            } else {
+                appendHistory(ts, value);
+            }
+        } else {
+            appendHistory(ts, value);
+        }
+        if (!listeners.isEmpty()) {
+            for (Consumer<Snapshot> listener : listeners) listener.accept(value);
+        }
+    }
+
+    private void appendHistory(long ts, Snapshot value) {
+        if (histSize == HISTORY_CAP) {
+            histSnaps[histHead] = value;
+            histTs[histHead] = ts;
+            histHead = (histHead + 1) % HISTORY_CAP;
+        } else {
+            int tail = (histHead + histSize) % HISTORY_CAP;
+            histTs[tail] = ts;
+            histSnaps[tail] = value;
+            histSize++;
+        }
     }
 
     public static double[] diagonal(double variance) {
         double[] matrix = new double[36];
-        for (int i = 0; i < 6; i++) matrix[i * 6 + i] = variance;
+        matrix[0] = variance;
+        matrix[7] = variance;
+        matrix[14] = variance;
+        matrix[21] = variance;
+        matrix[28] = variance;
+        matrix[35] = variance;
         return matrix;
     }
 }

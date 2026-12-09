@@ -173,4 +173,51 @@ public final class SpatialServiceTest {
         double[] bearing = Transform.cameraBearingRadians(cam, new double[]{2.0, 0, 0});
         assertEquals(90.0, Math.toDegrees(bearing[0]), 1e-3);
     }
+
+    @Test
+    public void transformFastAlgebraMatchesReference() {
+        Transform a = Transform.from(new float[]{0.4f, -0.7f, 1.2f}, new float[]{0.1f, 0.2f, -0.15f, 0.96f});
+        Transform b = Transform.from(new float[]{-0.3f, 0.5f, 0.8f}, new float[]{-0.2f, 0.1f, 0.3f, 0.92f});
+
+        Transform invTimesRef = a.inverse().times(b);
+        Transform invTimesFast = a.inverseTimes(b);
+        Transform timesInvRef = a.times(b.inverse());
+        Transform timesInvFast = a.timesInverse(b);
+        for (int i = 0; i < 16; i++) {
+            assertEquals(invTimesRef.m[i], invTimesFast.m[i], 1e-12);
+            assertEquals(timesInvRef.m[i], timesInvFast.m[i], 1e-12);
+        }
+
+        double deg = a.rotationDegrees(b);
+        assertTrue(a.isRotationLessThanDegrees(b, deg + 0.5));
+        assertFalse(a.isRotationLessThanDegrees(b, Math.max(0.0, deg - 0.5)));
+
+        float[] proj = new float[]{1.5f, 0, 0, 0, 0, 2.0f, 0, 0, 0, 0, -1.01f, -1f, 0, 0, -0.1f, 0};
+        double[] pt = new double[]{0.6, -0.4, -2.2};
+        float[] refScreen = Transform.projectToScreen(a, pt, proj, 1080, 2400);
+        float[] fastScreen = new float[2];
+        assertTrue(Transform.projectToScreen(a.m, pt[0], pt[1], pt[2], proj, 1080, 2400, fastScreen));
+        assertNotNull(refScreen);
+        assertEquals(refScreen[0], fastScreen[0], 1e-5f);
+        assertEquals(refScreen[1], fastScreen[1], 1e-5f);
+    }
+
+    @Test
+    public void ringBufferWrapAroundPreservesHistoryAndInterpolation() {
+        AbsolutePoseService s = new AbsolutePoseService();
+        s.start();
+        s.selectMap("room-ring", 1);
+        s.setWorldReference(translate(0, 0, 0), AbsolutePoseService.VISUAL);
+
+        long base = 1_000_000_000L;
+        for (int i = 0; i < 2500; i++) {
+            s.submitArFrame(base + i * 10_000_000L, translate(i * 0.01, 0, 0));
+        }
+        // 最新帧为 i=2499 -> x = 24.99
+        assertEquals(24.99, s.latest().mapFromCamera()[12], 1e-4);
+        // 历史窗口保留最后 600 帧（i=1900..2499），查询 i=2200.5 应精确插值到 22.005
+        AbsolutePoseService.Snapshot mid = s.at(base + 2200 * 10_000_000L + 5_000_000L);
+        assertNotNull(mid);
+        assertEquals(22.005, mid.mapFromCamera()[12], 1e-4);
+    }
 }

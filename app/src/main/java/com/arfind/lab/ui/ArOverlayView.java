@@ -11,7 +11,8 @@ import java.util.*;
 /**
  * 消费级 AR 叠加层：
  * - 屏幕坐标 EMA 防抖平滑，消除手抖造成的标签跳动；
- * - 零帧内 RectF 分配，保持 60fps 渲染流畅；
+ * - 零帧内 Transform/RectF/投影缓冲区分配（直接复用 scratch 数组并计算 R^T*(p-t)），保持 60fps 渲染流畅；
+ * - 地点列表更新时自动清理平滑缓存中的过期键，防止内存泄漏；
  * - 精密寻物到达反馈（< 0.65m 高亮提示“就在眼前”），焦点仅在目标变化时回调，杜绝 BottomSheet 重建风暴。
  */
 public final class ArOverlayView extends View {
@@ -36,6 +37,8 @@ public final class ArOverlayView extends View {
     private final Paint navRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path arrowPath = new Path();
     private final RectF tempRect = new RectF();
+    private final float[] scratchScreen = new float[2];
+    private final double[] scratchBearing = new double[2];
     private final Map<String, float[]> smoothedScreenPos = new HashMap<>();
 
     private List<Location> locations = List.of();
@@ -89,6 +92,11 @@ public final class ArOverlayView extends View {
 
     public void setLocations(List<Location> locations) {
         this.locations = locations == null ? List.of() : List.copyOf(locations);
+        if (!smoothedScreenPos.isEmpty()) {
+            Set<String> activeIds = new HashSet<>(this.locations.size());
+            for (Location loc : this.locations) activeIds.add(loc.id);
+            smoothedScreenPos.keySet().retainAll(activeIds);
+        }
         postInvalidate();
     }
 
@@ -113,44 +121,57 @@ public final class ArOverlayView extends View {
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
-        float cx = w / 2f;
-        float cy = h / 2f;
+        float cx = w * 0.5f;
+        float cy = h * 0.5f;
 
         Location newFocused = null;
         double newFocusedDist = Double.NaN;
-        float bestScreenDist = UiKit.dp(getContext(), 64);
+        float bestScreenDistSq = UiKit.dp(getContext(), 64);
+        bestScreenDistSq *= bestScreenDistSq;
 
-        if (snapshot != null && snapshot.mapFromCamera() != null && projectionMatrix != null) {
-            Transform cam = new Transform(snapshot.mapFromCamera());
+        double[] camMat = (snapshot != null && projectionMatrix != null) ? snapshot.mapFromCamera() : null;
+        if (camMat != null) {
+            double camX = camMat[12], camY = camMat[13], camZ = camMat[14];
+            String snapMapId = snapshot.mapId();
 
-            // 1. 投影并绘制所有已定位地点实体标签（带屏幕坐标平滑防抖）
-            for (Location loc : locations) {
+            // 1. 投影并绘制所有已定位地点实体标签（零 Transform 分配，直接计算 R^T*(p-t)）
+            for (int i = 0, n = locations.size(); i < n; i++) {
+                Location loc = locations.get(i);
                 if (loc.status != Location.Status.LOCATED || loc.mapFromLocation == null) continue;
-                if (snapshot.mapId() != null && loc.mapId != null && !snapshot.mapId().equals(loc.mapId)) continue;
+                if (snapMapId != null && loc.mapId != null && !snapMapId.equals(loc.mapId)) continue;
 
-                double[] point = new double[]{loc.mapFromLocation[12], loc.mapFromLocation[13], loc.mapFromLocation[14]};
-                double dist = cam.distance(new Transform(loc.mapFromLocation));
-                float[] screen = Transform.projectToScreen(cam, point, projectionMatrix, w, h);
-                if (screen == null) {
+                double lx = loc.mapFromLocation[12], ly = loc.mapFromLocation[13], lz = loc.mapFromLocation[14];
+                if (!Transform.projectToScreen(camMat, lx, ly, lz, projectionMatrix, w, h, scratchScreen)) {
                     smoothedScreenPos.remove(loc.id);
                     continue;
                 }
 
+                float rawX = scratchScreen[0], rawY = scratchScreen[1];
                 float[] smooth = smoothedScreenPos.get(loc.id);
-                if (smooth == null || Math.hypot(screen[0] - smooth[0], screen[1] - smooth[1]) > 180f) {
-                    smooth = new float[]{screen[0], screen[1]};
+                if (smooth == null) {
+                    smooth = new float[]{rawX, rawY};
                     smoothedScreenPos.put(loc.id, smooth);
                 } else {
-                    smooth[0] += (screen[0] - smooth[0]) * POS_EMA_ALPHA;
-                    smooth[1] += (screen[1] - smooth[1]) * POS_EMA_ALPHA;
+                    float ddx = rawX - smooth[0], ddy = rawY - smooth[1];
+                    if (ddx * ddx + ddy * ddy > 180f * 180f) {
+                        smooth[0] = rawX;
+                        smooth[1] = rawY;
+                    } else {
+                        smooth[0] += ddx * POS_EMA_ALPHA;
+                        smooth[1] += ddy * POS_EMA_ALPHA;
+                    }
                 }
 
                 float sx = smooth[0], sy = smooth[1];
                 if (sx < -80 || sx > w + 80 || sy < -80 || sy > h + 80) continue;
 
-                float distToCrosshair = (float) Math.hypot(sx - cx, sy - cy);
-                if (distToCrosshair < bestScreenDist) {
-                    bestScreenDist = distToCrosshair;
+                double dx = lx - camX, dy = ly - camY, dz = lz - camZ;
+                double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+                float cdx = sx - cx, cdy = sy - cy;
+                float distToCrosshairSq = cdx * cdx + cdy * cdy;
+                if (distToCrosshairSq < bestScreenDistSq) {
+                    bestScreenDistSq = distToCrosshairSq;
                     newFocused = loc;
                     newFocusedDist = dist;
                 }
@@ -162,31 +183,31 @@ public final class ArOverlayView extends View {
 
             // 2. 精密寻物引导（视野内目标环 + 视野外方向指针 + 近距到达反馈）
             if (navigatingTarget != null && navigatingTarget.mapFromLocation != null) {
-                double[] targetPt = new double[]{
-                        navigatingTarget.mapFromLocation[12],
-                        navigatingTarget.mapFromLocation[13],
-                        navigatingTarget.mapFromLocation[14]
-                };
-                double dist = cam.distance(new Transform(navigatingTarget.mapFromLocation));
-                double[] bearing = Transform.cameraBearingRadians(cam, targetPt);
+                double tx0 = navigatingTarget.mapFromLocation[12];
+                double ty0 = navigatingTarget.mapFromLocation[13];
+                double tz0 = navigatingTarget.mapFromLocation[14];
+                double dx = tx0 - camX, dy = ty0 - camY, dz = tz0 - camZ;
+                double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+                Transform.cameraBearingRadians(camMat, tx0, ty0, tz0, scratchBearing);
                 boolean arrived = dist < ARRIVAL_DISTANCE_M;
                 if (proximityListener != null) {
-                    proximityListener.onProximityUpdate(navigatingTarget, dist, Math.toDegrees(bearing[0]), arrived);
+                    proximityListener.onProximityUpdate(navigatingTarget, dist, Math.toDegrees(scratchBearing[0]), arrived);
                 }
 
-                float[] screen = Transform.projectToScreen(cam, targetPt, projectionMatrix, w, h);
-                boolean inView = screen != null
-                        && screen[0] >= UiKit.dp(getContext(), 32) && screen[0] <= w - UiKit.dp(getContext(), 32)
-                        && screen[1] >= UiKit.dp(getContext(), 90) && screen[1] <= h - UiKit.dp(getContext(), 170);
+                boolean visible = Transform.projectToScreen(camMat, tx0, ty0, tz0, projectionMatrix, w, h, scratchScreen);
+                boolean inView = visible
+                        && scratchScreen[0] >= UiKit.dp(getContext(), 32) && scratchScreen[0] <= w - UiKit.dp(getContext(), 32)
+                        && scratchScreen[1] >= UiKit.dp(getContext(), 90) && scratchScreen[1] <= h - UiKit.dp(getContext(), 170);
 
                 if (inView) {
                     float[] s = smoothedScreenPos.get(navigatingTarget.id);
-                    float tx = s != null ? s[0] : screen[0];
-                    float ty = s != null ? s[1] : screen[1];
+                    float tx = s != null ? s[0] : scratchScreen[0];
+                    float ty = s != null ? s[1] : scratchScreen[1];
                     navRingPaint.setColor(arrived ? Color.rgb(52, 211, 153) : Color.rgb(76, 217, 100));
                     canvas.drawCircle(tx, ty, UiKit.dp(getContext(), arrived ? 28 : 22), navRingPaint);
                 } else {
-                    drawNavigationArrow(canvas, w, h, bearing[0]);
+                    drawNavigationArrow(canvas, w, h, scratchBearing[0]);
                 }
             }
         }
@@ -223,7 +244,7 @@ public final class ArOverlayView extends View {
         float boxW = Math.max(nameW, distW) + padH * 2;
         float boxH = UiKit.dp(getContext(), 38);
 
-        float left = sx - boxW / 2f;
+        float left = sx - boxW * 0.5f;
         float top = sy - boxH - UiKit.dp(getContext(), 12);
         tempRect.set(left, top, left + boxW, top + boxH);
 
@@ -242,8 +263,8 @@ public final class ArOverlayView extends View {
     }
 
     private void drawNavigationArrow(Canvas canvas, int w, int h, double yawRad) {
-        float cx = w / 2f;
-        float cy = h / 2f;
+        float cx = w * 0.5f;
+        float cy = h * 0.5f;
         float radius = Math.min(w, h) * 0.30f;
 
         float angleRad = (float) yawRad;

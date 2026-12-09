@@ -28,6 +28,8 @@ public final class LightGlueEngine implements AutoCloseable {
     private static final String DEFAULT_QNN_SOC_MODEL = "69";
 
     private static final float[] BYTE_TO_FLOAT = new float[256];
+    private static final float[] ZERO_PAD = new float[KEYPOINT_LIMIT * FEATURE_DIM];
+    private static volatile String cachedManifestRevision;
     static {
         for (int i = 0; i < 256; i++) {
             BYTE_TO_FLOAT[i] = i / 255f;
@@ -41,6 +43,7 @@ public final class LightGlueEngine implements AutoCloseable {
     private final File profileDirectory;
     private final Object extractLock = new Object();
     private FloatBuffer imageBuffer;
+    private final float[] imageScratch = new float[MODEL_WIDTH * MODEL_HEIGHT];
     private int cachedSrcW = -1, cachedSrcH = -1;
     private int[] xLut, yLut;
     private final ThreadLocal<FloatBuffer[]> matchBuffers = ThreadLocal.withInitial(() -> new FloatBuffer[4]);
@@ -188,13 +191,16 @@ public final class LightGlueEngine implements AutoCloseable {
         if (!folder.exists() && !folder.mkdirs()) throw new IOException("模型目录创建失败");
         File target = new File(folder, name), stamp = new File(folder, name + ".json");
         try {
-            String revision;
-            try (InputStream in = context.getAssets().open("models/manifest.json");
-                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-                byte[] buffer = new byte[4096];
-                int count;
-                while ((count = in.read(buffer)) >= 0) out.write(buffer, 0, count);
-                revision = new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            String revision = cachedManifestRevision;
+            if (revision == null) {
+                try (InputStream in = context.getAssets().open("models/manifest.json");
+                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buffer = new byte[4096];
+                    int count;
+                    while ((count = in.read(buffer)) >= 0) out.write(buffer, 0, count);
+                    revision = new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+                    cachedManifestRevision = revision;
+                }
             }
             if (target.isFile() && stamp.isFile()) {
                 JSONObject saved = JsonFiles.read(stamp);
@@ -243,22 +249,25 @@ public final class LightGlueEngine implements AutoCloseable {
             FloatBuffer data = imageBuffer;
             data.clear();
             byte[] gray = image.gray;
+            float[] scratch = imageScratch;
             if (image.width == MODEL_WIDTH && image.height == MODEL_HEIGHT) {
                 int total = MODEL_WIDTH * MODEL_HEIGHT;
                 for (int i = 0; i < total; i++) {
-                    data.put(BYTE_TO_FLOAT[gray[i] & 0xFF]);
+                    scratch[i] = BYTE_TO_FLOAT[gray[i] & 0xFF];
                 }
             } else {
                 ensureResizeLut(image.width, image.height);
                 int[] xl = xLut;
                 int[] yl = yLut;
+                int dst = 0;
                 for (int y = 0; y < MODEL_HEIGHT; y++) {
                     int rowOffset = yl[y];
                     for (int x = 0; x < MODEL_WIDTH; x++) {
-                        data.put(BYTE_TO_FLOAT[gray[rowOffset + xl[x]] & 0xFF]);
+                        scratch[dst++] = BYTE_TO_FLOAT[gray[rowOffset + xl[x]] & 0xFF];
                     }
                 }
             }
+            data.put(scratch);
             data.flip();
 
             try (OnnxTensor tensor = OnnxTensor.createTensor(environment, data, new long[]{1, 1, MODEL_HEIGHT, MODEL_WIDTH});
@@ -316,9 +325,8 @@ public final class LightGlueEngine implements AutoCloseable {
         buffer.clear();
         if (descriptors) {
             for (float[] values : features.descriptors) buffer.put(values);
-            for (int i = features.descriptors.length; i < count; i++) {
-                for (int j = 0; j < width; j++) buffer.put(0f);
-            }
+            int padFloats = (count - features.descriptors.length) * width;
+            if (padFloats > 0) buffer.put(ZERO_PAD, 0, padFloats);
         } else {
             float sx = MODEL_WIDTH / (float) features.width, sy = MODEL_HEIGHT / (float) features.height;
             float scale = MODEL_WIDTH / 2f;
@@ -326,10 +334,8 @@ public final class LightGlueEngine implements AutoCloseable {
                 buffer.put((key[0] * sx - MODEL_WIDTH / 2f) / scale);
                 buffer.put((key[1] * sy - MODEL_HEIGHT / 2f) / scale);
             }
-            for (int i = features.keypoints.length; i < count; i++) {
-                buffer.put(0f);
-                buffer.put(0f);
-            }
+            int padFloats = (count - features.keypoints.length) * 2;
+            if (padFloats > 0) buffer.put(ZERO_PAD, 0, padFloats);
         }
         buffer.flip();
         return OnnxTensor.createTensor(environment, buffer, new long[]{1, count, width});

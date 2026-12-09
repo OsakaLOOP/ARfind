@@ -354,8 +354,8 @@ public final class ArSessionController implements CameraRenderer.Listener {
         if (visualCoordinator.scanning()) {
             if (ts - lastCaptureNs < SCAN_MIN_INTERVAL_NS) return false;
             if (lastScanCapturePose == null) return true;
-            return lastScanCapturePose.distance(currentPose) >= 0.10
-                    || lastScanCapturePose.rotationDegrees(currentPose) >= 10.0;
+            return lastScanCapturePose.distanceSquared(currentPose) >= 0.10 * 0.10
+                    || !lastScanCapturePose.isRotationLessThanDegrees(currentPose, 10.0);
         }
         // 定位模式：未锁定时快速重定位；已锁定稳态时仅在显著移动或周期漂移检查时触发
         if (poseService == null || poseService.latest() == null) {

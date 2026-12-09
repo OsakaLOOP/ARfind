@@ -35,27 +35,33 @@ public final class FrameQualityAnalyzer {
         int marginX = Math.max(2, width / 10);
         int marginY = Math.max(2, height / 10);
         int step = Math.max(2, Math.min(width, height) / 80);
+        int endX = width - marginX;
+        int endY = height - marginY;
 
-        long lumaSum = 0;
-        long gradSum = 0;
+        int lumaSum = 0;
+        int gradSum = 0;
         int samples = 0;
 
-        for (int y = marginY; y < height - marginY; y += step) {
-            int row = y * width;
-            int rowUp = (y - 1) * width;
-            int rowDown = (y + 1) * width;
-            for (int x = marginX; x < width - marginX; x += step) {
-                int c = gray[row + x] & 0xFF;
-                int l = gray[row + x - 1] & 0xFF;
-                int r = gray[row + x + 1] & 0xFF;
+        int rowStep = step * width;
+        int row = marginY * width;
+        for (int y = marginY; y < endY; y += step, row += rowStep) {
+            int rowUp = row - width;
+            int rowDown = row + width;
+            for (int x = marginX; x < endX; x += step) {
+                int idx = row + x;
+                int c = gray[idx] & 0xFF;
+                int l = gray[idx - 1] & 0xFF;
+                int r = gray[idx + 1] & 0xFF;
                 int u = gray[rowUp + x] & 0xFF;
                 int d = gray[rowDown + x] & 0xFF;
                 lumaSum += c;
-                // 中心差分梯度强度 + 拉普拉斯响应混合，对运动模糊和纯白墙均敏感
-                int gx = Math.abs(r - l);
-                int gy = Math.abs(d - u);
-                int lap = Math.abs(4 * c - l - r - u - d);
-                gradSum += (gx + gy + lap);
+                int gx = r - l;
+                if (gx < 0) gx = -gx;
+                int gy = d - u;
+                if (gy < 0) gy = -gy;
+                int lap = (c << 2) - l - r - u - d;
+                if (lap < 0) lap = -lap;
+                gradSum += gx + gy + lap;
                 samples++;
             }
         }

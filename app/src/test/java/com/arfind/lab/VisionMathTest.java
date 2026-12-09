@@ -181,4 +181,57 @@ public final class VisionMathTest {
         }
         MapCodec.write(map, new ByteArrayOutputStream());
     }
+
+    @Test
+    public void se3Invert6x6HandlesBothDiagonalAndDenseMatrices() {
+        double[] diag = AbsolutePoseService.diagonal(0.025);
+        double[] invDiag = SE3Fusion.invert6x6(diag);
+        assertEquals(40.0, invDiag[0], 1e-9);
+        assertEquals(40.0, invDiag[35], 1e-9);
+
+        double[] dense = AbsolutePoseService.diagonal(0.2);
+        dense[1] = dense[6] = 0.03;
+        dense[8] = dense[13] = -0.02;
+        dense[22] = dense[27] = 0.015;
+        double[] invDense = SE3Fusion.invert6x6(dense);
+        for (int r = 0; r < 6; r++) {
+            for (int c = 0; c < 6; c++) {
+                double sum = 0.0;
+                for (int k = 0; k < 6; k++) sum += dense[r * 6 + k] * invDense[k * 6 + c];
+                assertEquals(r == c ? 1.0 : 0.0, sum, 1e-10);
+            }
+        }
+    }
+
+    @Test
+    public void se3FuseWorksWithDenseCovarianceFallback() {
+        Transform base = Transform.from(new float[]{1.0f, 0.2f, -0.3f}, new float[]{0.02f, 0.05f, -0.01f, 0.998f});
+        Transform near = Transform.from(new float[]{1.04f, 0.21f, -0.29f}, new float[]{0.022f, 0.048f, -0.011f, 0.998f});
+        double[] cov = AbsolutePoseService.diagonal(0.02);
+        cov[1] = cov[6] = 0.002;
+        SE3Fusion.FusionResult res = SE3Fusion.fuse(List.of(
+                new SE3Fusion.CandidatePose(base, cov, 40),
+                new SE3Fusion.CandidatePose(near, cov, 35)
+        ), 9.49);
+        assertNotNull(res);
+        assertEquals(2, res.contributingCount());
+        assertEquals(1.02, res.pose().m[12], 5e-3);
+        assertTrue(res.covariance6x6()[0] < cov[0]);
+    }
+
+    @Test
+    public void keyframePrecomputePointsUpdatesCountWithoutRecomputingDescriptor() {
+        float[][] kpts = new float[][]{{10f, 20f}, {30f, 40f}};
+        float[][] desc = new float[2][256];
+        desc[0][0] = 1.0f;
+        desc[1][1] = 1.0f;
+        MapData.Keyframe kf = new MapData.Keyframe(
+                new Features(640, 480, kpts, desc), Transform.identity(), 500, 500, 320, 240, 1L);
+        float[] firstMean = kf.meanDescriptor;
+        assertEquals(0, kf.validPointCount);
+        kf.points[0] = new double[]{0.5, -0.2, -1.5};
+        kf.precomputePoints();
+        assertEquals(1, kf.validPointCount);
+        assertSame("precomputePoints should not reallocate meanDescriptor", firstMean, kf.meanDescriptor);
+    }
 }

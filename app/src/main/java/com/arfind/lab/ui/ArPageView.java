@@ -93,8 +93,9 @@ public final class ArPageView {
     private double crosshairDepthM = 1.0;
     private boolean arrivalHapticFired;
 
-    // 增量刷新键，避免无变化时重建 BottomSheet 展开区
-    private String lastExpandedKey = "";
+    // O(1) 引用级增量刷新标记，消除对全量目录列表执行 O(N) hashCode() 与字符串拼接
+    private String lastExpandedLocId = "";
+    private com.arfind.lab.domain.CatalogUseCases.State lastExpandedData;
 
     public ArPageView(Context context, GLSurfaceView cameraView, ThumbnailStore thumbnails, Listener listener) {
         this.context = context;
@@ -568,12 +569,13 @@ public final class ArPageView {
             secondaryActionBtn.setText(sheetBehavior.getState() == BottomSheetBehavior.STATE_EXPANDED ? "收起" : "地点列表");
         }
 
-        String expandedKey = (activeLoc != null ? activeLoc.id : "NONE")
-                + "|" + (latestUiState != null ? latestUiState.hashCode() : 0);
-        if (!forceExpandedRebuild && expandedKey.equals(lastExpandedKey)) {
+        String activeLocId = activeLoc != null ? activeLoc.id : "NONE";
+        com.arfind.lab.domain.CatalogUseCases.State currentData = latestUiState != null ? latestUiState.data() : null;
+        if (!forceExpandedRebuild && currentData == lastExpandedData && activeLocId.equals(lastExpandedLocId)) {
             return;
         }
-        lastExpandedKey = expandedKey;
+        lastExpandedLocId = activeLocId;
+        lastExpandedData = currentData;
 
         sheetExpandedContent.removeAllViews();
         if (latestUiState == null) return;

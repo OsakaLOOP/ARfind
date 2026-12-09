@@ -11,9 +11,9 @@ import java.util.function.Consumer;
  * 端侧视觉定位与增量空间建图引擎：
  * - 时间预算级联定位（杜绝长尾多秒阻塞）；
  * - 先验引导邻域剪枝（已定位稳态下仅匹配局部邻域关键帧）；
- * - 平移 + 旋转联合关键帧多样性门控（支持原地转头扫描柜体并防止来回走动重复采集）；
- * - 在线增量视觉记忆扩充（日常使用中静默补充新视角/新光照关键帧）；
- * - 有界 LRU 匹配缓存（防止 OOM 同时保持复算毫秒级）。
+ * - 平移 + 旋转联合关键帧多样性门控（零开方/零 acos 快速判定）；
+ * - 对称 FeaturePair LRU 缓存（消除 (A,B)/(B,A) 重复 LightGlue 推理）；
+ * - 增量点云预计算（三角化后仅刷新包围盒，不重复计算 512x256 描述子均值）。
  */
 public final class Localizer implements AutoCloseable {
     public static final long DEFAULT_RELOCALIZE_BUDGET_MS = 750L;
@@ -47,22 +47,24 @@ public final class Localizer implements AutoCloseable {
         if (map.frames.size() >= MapCodec.MAX_KEYFRAMES) return false;
 
         MapData.Keyframe last = map.frames.get(map.frames.size() - 1);
-        double distFromLast = last.mapFromCamera.distance(candidatePose);
-        double rotFromLast = last.mapFromCamera.rotationDegrees(candidatePose);
-        if (distFromLast < 0.12 && rotFromLast < 12.0) {
+        if (last.mapFromCamera.distanceSquared(candidatePose) < 0.12 * 0.12
+                && last.mapFromCamera.isRotationLessThanDegrees(candidatePose, 12.0)) {
             return false;
         }
         return isNovelViewpoint(map, candidatePose, 0.09, 9.0);
     }
 
-    /** 检查候选视角是否与地图中所有已有关键帧保持足够空间或视角差异。 */
+    /** 检查候选视角是否与地图中所有已有关键帧保持足够空间或视角差异（先判平方距离再判旋转迹，零开方零 acos）。 */
     public static boolean isNovelViewpoint(MapData map, Transform candidatePose,
                                            double minDistMeters, double minRotDegrees) {
         if (map == null || candidatePose == null) return false;
-        for (MapData.Keyframe existing : map.frames) {
-            double d = existing.mapFromCamera.distance(candidatePose);
-            double r = existing.mapFromCamera.rotationDegrees(candidatePose);
-            if (d < minDistMeters && r < minRotDegrees) {
+        double minDistSq = minDistMeters * minDistMeters;
+        double minCos = Math.cos(Math.toRadians(minRotDegrees));
+        List<MapData.Keyframe> frames = map.frames;
+        for (int i = 0, n = frames.size(); i < n; i++) {
+            Transform existing = frames.get(i).mapFromCamera;
+            if (existing.distanceSquared(candidatePose) < minDistSq
+                    && (existing.rotationTrace(candidatePose) - 1.0) * 0.5 > minCos) {
                 return false;
             }
         }
@@ -76,17 +78,18 @@ public final class Localizer implements AutoCloseable {
         refined.sessionId = source.sessionId;
         refined.createdWallMs = source.createdWallMs;
         refined.cloudAnchorId = source.cloudAnchorId;
-        for (int i = 0; i < source.frames.size(); i++) {
+        int total = source.frames.size();
+        for (int i = 0; i < total; i++) {
             long started = System.nanoTime();
-            progress.accept(new ComputeProgress("优化空间模型", i, source.frames.size(), 0, -1, -1, -1, -1, Double.NaN, Double.NaN));
+            progress.accept(new ComputeProgress("优化空间模型", i, total, 0, -1, -1, -1, -1, Double.NaN, Double.NaN));
             MapData.Keyframe previous = source.frames.get(i);
             MapData.Keyframe frame = new MapData.Keyframe(previous.features, updatedPoses.get(i),
                     previous.fx, previous.fy, previous.cx, previous.cy, previous.timestampNs);
             matchNeighbors(refined, frame, 3, progress);
+            frame.precomputePoints();
             refined.frames.add(frame);
-            progress.accept(new ComputeProgress("优化空间模型", i + 1, source.frames.size(), millis(started), -1, -1, -1, -1, Double.NaN, Double.NaN));
+            progress.accept(new ComputeProgress("优化空间模型", i + 1, total, millis(started), -1, -1, -1, -1, Double.NaN, Double.NaN));
         }
-        refined.precomputeAll();
         return refined;
     }
 
@@ -99,7 +102,7 @@ public final class Localizer implements AutoCloseable {
         MapData.Keyframe frame = new MapData.Keyframe(features, mapFromCamera,
                 observation.fx, observation.fy, observation.cx, observation.cy, observation.timestampNs);
         matchNeighbors(map, frame, 3, progress);
-        frame.precompute();
+        frame.precomputePoints();
         map.frames.add(frame);
         return frame;
     }
@@ -118,7 +121,7 @@ public final class Localizer implements AutoCloseable {
         MapData.Keyframe frame = new MapData.Keyframe(queryFeatures, solution.mapFromCamera,
                 observation.fx, observation.fy, observation.cx, observation.cy, observation.timestampNs);
         matchNeighbors(map, frame, 2, p -> {});
-        frame.precompute();
+        frame.precomputePoints();
         if (frame.validPointCount < 16) return false;
         map.frames.add(frame);
         return true;
@@ -133,10 +136,11 @@ public final class Localizer implements AutoCloseable {
         if (map.frames.isEmpty()) return;
 
         List<ScoredNeighbor> scored = new ArrayList<>();
-        for (int i = 0; i < map.frames.size(); i++) {
+        for (int i = 0, n = map.frames.size(); i < n; i++) {
             MapData.Keyframe other = map.frames.get(i);
-            double baseline = other.mapFromCamera.distance(frame.mapFromCamera);
-            if (baseline < 0.06 || baseline > 3.0) continue;
+            double d2 = other.mapFromCamera.distanceSquared(frame.mapFromCamera);
+            if (d2 < 0.06 * 0.06 || d2 > 3.0 * 3.0) continue;
+            double baseline = Math.sqrt(d2);
             double angleDeg = other.mapFromCamera.rotationDegrees(frame.mapFromCamera);
             double score = baseline * Math.min(1.0, angleDeg / 15.0 + 0.1);
             scored.add(new ScoredNeighbor(i, baseline, score));
@@ -161,7 +165,7 @@ public final class Localizer implements AutoCloseable {
         }
         if (selected.isEmpty()) {
             int lastIdx = map.frames.size() - 1;
-            if (map.frames.get(lastIdx).mapFromCamera.distance(frame.mapFromCamera) >= 0.05) {
+            if (map.frames.get(lastIdx).mapFromCamera.distanceSquared(frame.mapFromCamera) >= 0.05 * 0.05) {
                 selected.add(lastIdx);
             }
         }
@@ -169,18 +173,35 @@ public final class Localizer implements AutoCloseable {
         for (int index : selected) {
             MapData.Keyframe previous = map.frames.get(index);
             long start = System.nanoTime();
-            FeaturePair pair = new FeaturePair(previous.features, frame.features);
-            List<LightGlueEngine.Match> matches = mappingMatches.get(pair);
-            if (matches == null) {
-                matches = List.copyOf(engine.match(previous.features, frame.features));
-                mappingMatches.put(pair, matches);
-            }
+            List<LightGlueEngine.Match> matches = getOrComputeMatches(previous.features, frame.features);
             Geometry.triangulate(previous, frame, matches);
-            previous.precompute();
+            previous.precomputePoints();
             progress.accept(new ComputeProgress("空间融合", 1, 1, millis(start),
                     Math.min(previous.features.keypoints.length, frame.features.keypoints.length),
                     matches.size(), -1, -1, Double.NaN, Double.NaN));
         }
+    }
+
+    /** 对称缓存查询：若缓存命中反向对 (b, a) 则直接翻转索引复用，避免重复 LightGlue ONNX 推理。 */
+    private List<LightGlueEngine.Match> getOrComputeMatches(Features a, Features b) throws Exception {
+        FeaturePair direct = new FeaturePair(a, b);
+        List<LightGlueEngine.Match> cached = mappingMatches.get(direct);
+        if (cached != null) return cached;
+
+        FeaturePair reverse = new FeaturePair(b, a);
+        List<LightGlueEngine.Match> revCached = mappingMatches.get(reverse);
+        if (revCached != null) {
+            List<LightGlueEngine.Match> flipped = new ArrayList<>(revCached.size());
+            for (int i = 0, n = revCached.size(); i < n; i++) {
+                LightGlueEngine.Match m = revCached.get(i);
+                flipped.add(new LightGlueEngine.Match(m.b, m.a, m.score));
+            }
+            return flipped;
+        }
+
+        List<LightGlueEngine.Match> computed = List.copyOf(engine.match(a, b));
+        mappingMatches.put(direct, computed);
+        return computed;
     }
 
     public Geometry.Solution locate(MapData map, Observation observation, BooleanSupplier cancelled,
@@ -225,7 +246,6 @@ public final class Localizer implements AutoCloseable {
         List<Candidate> candidates = new ArrayList<>();
         for (int i = 0; i < maxCandidates; i++) {
             if (cancelled.getAsBoolean()) return null;
-            // 至少评估前 2 个最优候选后才触发时间预算提前结束
             if (i >= 2 && System.nanoTime() >= deadlineNs) break;
 
             MapData.Keyframe frame = ranked.get(i);
@@ -279,16 +299,22 @@ public final class Localizer implements AutoCloseable {
 
     private static boolean satisfiesQualityGate(List<Candidate> candidates) {
         if (candidates.isEmpty()) return false;
-        Candidate best = Collections.max(candidates, Comparator.comparingInt(c -> c.solution.inliers));
+        Candidate best = candidates.get(0);
+        for (int i = 1, n = candidates.size(); i < n; i++) {
+            if (candidates.get(i).solution.inliers > best.solution.inliers) {
+                best = candidates.get(i);
+            }
+        }
         if (best.solution.inliers < 20 || best.solution.reprojectionRms > 2.0 || best.solution.coverage < 0.05) {
             return false;
         }
         if (best.solution.inliers >= 36) return true;
 
         int consistentCount = 0;
-        for (Candidate c : candidates) {
-            if (best.solution.mapFromCamera.distance(c.solution.mapFromCamera) < 0.10
-                    && best.solution.mapFromCamera.rotationDegrees(c.solution.mapFromCamera) < 5.0) {
+        for (int i = 0, n = candidates.size(); i < n; i++) {
+            Transform candPose = candidates.get(i).solution.mapFromCamera;
+            if (best.solution.mapFromCamera.distanceSquared(candPose) < 0.10 * 0.10
+                    && best.solution.mapFromCamera.isRotationLessThanDegrees(candPose, 5.0)) {
                 consistentCount++;
             }
         }
@@ -299,52 +325,77 @@ public final class Localizer implements AutoCloseable {
         return (System.nanoTime() - start) / 1e6;
     }
 
-    /** 关键帧均值描述子余弦粗排 + 空间位姿先验加权。 */
+    /** 关键帧均值描述子余弦粗排 + 空间位姿先验加权（4 路展开点积，零多余 Transform 分配）。 */
     public List<MapData.Keyframe> rank(MapData map, Features query, AbsolutePoseService.Snapshot prior,
                                        BooleanSupplier cancelled) {
-        if (map.frames.isEmpty()) return List.of();
+        int frameCount = map.frames.size();
+        if (frameCount == 0) return List.of();
 
         float[] queryMean = new float[256];
         if (query.descriptors != null && query.descriptors.length > 0) {
-            for (float[] d : query.descriptors) {
-                for (int j = 0; j < 256; j++) queryMean[j] += d[j];
+            float[][] descs = query.descriptors;
+            int n = descs.length;
+            for (int i = 0; i < n; i++) {
+                float[] d = descs[i];
+                for (int j = 0; j < 256; j += 4) {
+                    queryMean[j]     += d[j];
+                    queryMean[j + 1] += d[j + 1];
+                    queryMean[j + 2] += d[j + 2];
+                    queryMean[j + 3] += d[j + 3];
+                }
             }
-            double norm = 0.0;
+            float invN = 1.0f / n;
+            double normSq = 0.0;
             for (int j = 0; j < 256; j++) {
-                queryMean[j] /= query.descriptors.length;
-                norm += queryMean[j] * queryMean[j];
+                float v = queryMean[j] * invN;
+                queryMean[j] = v;
+                normSq += v * v;
             }
-            norm = Math.sqrt(norm);
-            if (norm > 1e-12) {
-                for (int j = 0; j < 256; j++) queryMean[j] = (float) (queryMean[j] / norm);
+            if (normSq > 1e-24) {
+                float invNorm = (float) (1.0 / Math.sqrt(normSq));
+                for (int j = 0; j < 256; j += 4) {
+                    queryMean[j]     *= invNorm;
+                    queryMean[j + 1] *= invNorm;
+                    queryMean[j + 2] *= invNorm;
+                    queryMean[j + 3] *= invNorm;
+                }
             }
         }
 
-        boolean hasPrior = prior != null && prior.mapFromCamera() != null && prior.confidence() > 0.25;
-        Transform priorPose = hasPrior ? new Transform(prior.mapFromCamera()) : null;
-        float[] priorDir = hasPrior
-                ? new float[]{(float) priorPose.m[8], (float) priorPose.m[9], (float) priorPose.m[10]}
-                : null;
+        double[] priorMat = (prior != null && prior.confidence() > 0.25) ? prior.mapFromCamera() : null;
+        boolean hasPrior = priorMat != null;
+        double pTx = hasPrior ? priorMat[12] : 0.0;
+        double pTy = hasPrior ? priorMat[13] : 0.0;
+        double pTz = hasPrior ? priorMat[14] : 0.0;
+        float pDirX = hasPrior ? (float) priorMat[8] : 0f;
+        float pDirY = hasPrior ? (float) priorMat[9] : 0f;
+        float pDirZ = hasPrior ? (float) priorMat[10] : 0f;
 
-        List<Ranked> ranked = new ArrayList<>(map.frames.size());
-        for (MapData.Keyframe frame : map.frames) {
+        List<Ranked> ranked = new ArrayList<>(frameCount);
+        for (int i = 0; i < frameCount; i++) {
             if (cancelled.getAsBoolean()) break;
-            if (frame.meanDescriptor == null) frame.precompute();
+            MapData.Keyframe frame = map.frames.get(i);
+            if (frame.meanDescriptor == null) frame.precomputeFeatures();
 
-            float dot = 0.0f;
-            for (int j = 0; j < 256; j++) {
-                dot += queryMean[j] * frame.meanDescriptor[j];
+            float[] fm = frame.meanDescriptor;
+            float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
+            for (int j = 0; j < 256; j += 4) {
+                s0 += queryMean[j]     * fm[j];
+                s1 += queryMean[j + 1] * fm[j + 1];
+                s2 += queryMean[j + 2] * fm[j + 2];
+                s3 += queryMean[j + 3] * fm[j + 3];
             }
-            double descSim = Math.max(0.0, dot);
+            double descSim = Math.max(0.0, s0 + s1 + s2 + s3);
             double score = descSim;
 
             if (hasPrior) {
-                double dist = frame.mapFromCamera.distance(priorPose);
-                double sSpatial = Math.exp(-dist / 1.5);
-                double cosAngle = frame.direction[0] * priorDir[0]
-                        + frame.direction[1] * priorDir[1]
-                        + frame.direction[2] * priorDir[2];
-                double sAngle = Math.max(0.0, cosAngle);
+                double[] fmMat = frame.mapFromCamera.m;
+                double dx = fmMat[12] - pTx, dy = fmMat[13] - pTy, dz = fmMat[14] - pTz;
+                double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                double sSpatial = Math.exp(-dist * (1.0 / 1.5));
+                float[] dir = frame.direction;
+                double cosAngle = dir[0] * pDirX + dir[1] * pDirY + dir[2] * pDirZ;
+                double sAngle = cosAngle > 0.0 ? cosAngle : 0.0;
                 score = 0.45 * descSim + 0.35 * sSpatial + 0.20 * sAngle;
             }
             ranked.add(new Ranked(frame, score));
@@ -352,7 +403,7 @@ public final class Localizer implements AutoCloseable {
 
         ranked.sort(Comparator.comparingDouble(Ranked::score).reversed());
         List<MapData.Keyframe> ordered = new ArrayList<>(ranked.size());
-        for (Ranked candidate : ranked) ordered.add(candidate.frame);
+        for (int i = 0, n = ranked.size(); i < n; i++) ordered.add(ranked.get(i).frame);
         return ordered;
     }
 
