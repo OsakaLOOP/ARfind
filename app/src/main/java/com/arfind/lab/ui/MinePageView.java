@@ -10,42 +10,35 @@ import android.net.Uri;
 import android.provider.Settings;
 import android.view.View;
 import android.widget.*;
-import com.arfind.lab.BuildConfig;
-import com.arfind.lab.data.ExperimentMapAdapter;
+import com.arfind.lab.data.AppPreferences;
 import com.arfind.lab.domain.Location;
 import com.arfind.lab.domain.SpatialMap;
 import com.arfind.lab.feature.AppViewModel;
-import com.arfind.lab.spatial.AbsolutePoseService;
-import com.arfind.lab.vision.LightGlueEngine;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
-import com.google.ar.core.ArCoreApk;
 import java.util.*;
 
 /**
- * “我的”顶级页面：集中提供扫描建图、地图管理（含只读实验地图导入与 Cloud Anchor）、
- * 权限状态、存储管理、推理后端切换与系统诊断入口。
+ * 消费级“我的”页面：收敛为 4 项高实用价值管理入口（房间空间、性能模式、存储与备份、权限与指南），
+ * 彻底移除实验室术语、模型文件名、数据库名、裸推理后端枚举与归档实验地图入口。
  */
 public final class MinePageView {
     public interface Listener {
         AppViewModel.UiState currentState();
-        AbsolutePoseService poseService();
-        LightGlueEngine.Backend currentBackend();
-        boolean isOffline();
-        List<ExperimentMapAdapter.ReadOnlyMapInfo> discoverExperimentMaps();
-        void onStartNewScan(String mapName);
+        String activeMapId();
+        String performanceMode();
+        long storageBytes();
+        void onStartNewScan(String roomName);
         void onRescanMap(SpatialMap existing);
-        void onResetPoseReference();
         void onSelectMap(SpatialMap map);
-        void onImportExperimentMap(ExperimentMapAdapter.ReadOnlyMapInfo info);
-        void onHostCloudAnchor(SpatialMap map);
-        void onResolveCloudAnchor(SpatialMap map);
-        void onRequestCameraPermission();
-        void onRefreshStorage();
+        void onSelectPerformanceMode(String mode);
+        void onCleanCache();
+        void onExportBackup();
+        void onImportBackup();
         void onRestoreLocation(String locationId);
-        void onSelectBackend(LightGlueEngine.Backend backend);
+        void onRequestCameraPermission();
     }
 
     private final Context context;
@@ -60,7 +53,7 @@ public final class MinePageView {
         root.setFillViewport(true);
         content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(UiKit.dp(context, 20), UiKit.dp(context, 20), UiKit.dp(context, 20), UiKit.dp(context, 20));
+        content.setPadding(UiKit.dp(context, 18), UiKit.dp(context, 18), UiKit.dp(context, 18), UiKit.dp(context, 18));
         root.addView(content, new FrameLayout.LayoutParams(-1, -1));
     }
 
@@ -69,54 +62,48 @@ public final class MinePageView {
     public void render() {
         content.removeAllViews();
 
-        if (listener.isOffline()) {
-            TextView banner = UiKit.offlineBanner(context);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
-            blp.setMargins(0, 0, 0, UiKit.dp(context, 12));
-            content.addView(banner, blp);
-        }
-
-        TextView header = UiKit.text(context, "设置与管理", 26);
+        TextView header = UiKit.text(context, "我的空间", 26);
         header.setTypeface(Typeface.DEFAULT_BOLD);
         content.addView(header);
 
-        TextView sub = UiKit.text(context, "管理空间地图、系统权限、存储与推理后端", 14);
-        sub.setTextColor(Color.rgb(100, 105, 110));
+        TextView sub = UiKit.text(context, "管理房间记忆、数据备份与使用偏好", 13);
+        sub.setTextColor(Color.rgb(100, 108, 118));
         content.addView(sub);
 
         View spacer = new View(context);
-        content.addView(spacer, new LinearLayout.LayoutParams(-1, UiKit.dp(context, 12)));
+        content.addView(spacer, new LinearLayout.LayoutParams(-1, UiKit.dp(context, 14)));
 
         AppViewModel.UiState state = listener.currentState();
-        int mapCount = state != null ? state.data().maps().size() : 0;
+        int roomCount = state != null ? state.data().maps().size() : 0;
+        String activeName = resolveActiveRoomName(state, listener.activeMapId());
         boolean hasCamera = context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
 
         String[][] items = {
-                {"扫描与建图", "新建室内基准地图，或重扫已有地图以升级坐标版本"},
-                {"地图管理", "已保存 " + mapCount + " 张地图 · 支持切换、Cloud Anchor 与实验只读导入"},
-                {"权限状态", "相机权限：" + (hasCamera ? "已授予" : "未授予") + " · 网络：" + (listener.isOffline() ? "离线" : "在线")},
-                {"存储管理", "查看本地 Room 数据统计、刷新缓存与恢复归档地点"},
-                {"推理后端", "当前后端：" + listener.currentBackend().name() + " · 点击切换硬件加速引擎"},
-                {"系统诊断", "检查 ARCore、模型资产、位姿服务与 Cloud Anchor 配置"}
+                {"房间空间管理", roomCount == 0
+                        ? "还没有建立房间记忆 · 点击添加第一个房间"
+                        : "当前房间：" + activeName + "（共 " + roomCount + " 个房间）"},
+                {"性能与省电", "当前：" + UiKit.performanceModeLabel(listener.performanceMode()) + " · 按需平衡流畅度与电量"},
+                {"存储与数据备份", "已占用 " + UiKit.formatBytes(listener.storageBytes()) + " · 支持一键清理、备份导出与归档恢复"},
+                {"权限与使用指南", "相机权限：" + (hasCamera ? "已开启" : "未开启") + " · 查看 3 步快速上手说明"}
         };
 
         for (String[] it : items) {
             MaterialCardView card = new MaterialCardView(context);
-            card.setRadius(UiKit.dp(context, 12));
+            card.setRadius(UiKit.dp(context, 14));
             card.setCardBackgroundColor(Color.WHITE);
-            card.setStrokeColor(Color.rgb(230, 233, 236));
+            card.setStrokeColor(Color.rgb(230, 233, 238));
             card.setStrokeWidth(UiKit.dp(context, 1));
 
             LinearLayout box = new LinearLayout(context);
             box.setOrientation(LinearLayout.VERTICAL);
-            box.setPadding(UiKit.dp(context, 18), UiKit.dp(context, 14), UiKit.dp(context, 18), UiKit.dp(context, 14));
+            box.setPadding(UiKit.dp(context, 18), UiKit.dp(context, 15), UiKit.dp(context, 18), UiKit.dp(context, 15));
 
             TextView title = UiKit.text(context, it[0], 17);
             title.setTypeface(Typeface.DEFAULT_BOLD);
             box.addView(title);
 
             TextView subtitle = UiKit.text(context, it[1], 13);
-            subtitle.setTextColor(Color.rgb(120, 125, 130));
+            subtitle.setTextColor(Color.rgb(112, 120, 128));
             box.addView(subtitle);
 
             card.addView(box);
@@ -128,234 +115,195 @@ public final class MinePageView {
         }
     }
 
+    private static String resolveActiveRoomName(AppViewModel.UiState state, String activeId) {
+        if (state == null || activeId == null) return "未选择";
+        for (SpatialMap m : state.data().maps()) {
+            if (activeId.equals(m.id())) return m.name();
+        }
+        return "未选择";
+    }
+
     private void onCardClicked(String title) {
         switch (title) {
-            case "扫描与建图" -> showScanDialog();
-            case "地图管理" -> showMapDialog();
-            case "权限状态" -> showPermissionDialog();
-            case "存储管理" -> showStorageDialog();
-            case "推理后端" -> showBackendDialog();
-            case "系统诊断" -> showDiagnosticDialog();
+            case "房间空间管理" -> showRoomManagerDialog();
+            case "性能与省电" -> showPerformanceDialog();
+            case "存储与数据备份" -> showStorageAndBackupDialog();
+            case "权限与使用指南" -> showGuideAndPermissionDialog();
         }
     }
 
-    private void showScanDialog() {
-        AbsolutePoseService.Snapshot snap = listener.poseService().latest();
-        String msg = "当前活动地图：" + (snap != null && snap.mapId() != null ? snap.mapId() : "未选择")
-                + "\n位姿状态：" + (snap != null ? snap.status() : "等待定位")
-                + "\n\n说明：扫描至少采集 3 个不同视角（每次横向移动 ≥ 8 cm）并生成 ≥ 30 个空间点。";
-
-        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(context)
-                .setTitle("扫描与建图")
-                .setMessage(msg)
-                .setPositiveButton("新建地图扫描", (d, w) -> promptNewMapName())
-                .setNeutralButton("重置位姿参考", (d, w) -> listener.onResetPoseReference())
-                .setNegativeButton("关闭", null);
-        builder.show();
-    }
-
-    private void promptNewMapName() {
-        LinearLayout layout = new LinearLayout(context);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(UiKit.dp(context, 20), UiKit.dp(context, 10), UiKit.dp(context, 20), UiKit.dp(context, 10));
-        TextInputLayout field = new TextInputLayout(context);
-        field.setHint("地图名称（如：客厅、书房）");
-        TextInputEditText input = new TextInputEditText(context);
-        input.setText("室内地图");
-        field.addView(input);
-        layout.addView(field);
-
-        new MaterialAlertDialogBuilder(context)
-                .setTitle("开始新地图扫描")
-                .setView(layout)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("进入 AR 扫描", (d, w) -> {
-                    String name = input.getText() == null ? "室内地图" : input.getText().toString().trim();
-                    listener.onStartNewScan(name.isBlank() ? "室内地图" : name);
-                })
-                .show();
-    }
-
-    private void showMapDialog() {
+    private void showRoomManagerDialog() {
         AppViewModel.UiState state = listener.currentState();
         List<SpatialMap> maps = state != null ? state.data().maps() : List.of();
-        List<ExperimentMapAdapter.ReadOnlyMapInfo> expMaps = listener.discoverExperimentMaps();
+        String activeId = listener.activeMapId();
 
         List<String> labels = new ArrayList<>();
         for (SpatialMap m : maps) {
-            labels.add(m.name() + " (v" + m.coordinateVersion() + ") · "
-                    + m.keyframes() + "帧 · 质量 " + Math.round(m.quality() * 100) + "%"
-                    + (m.cloudAnchorId() != null ? " · 已托管云锚点" : ""));
+            boolean isCurrent = m.id().equals(activeId);
+            labels.add((isCurrent ? "✓ " : "") + m.name() + (isCurrent ? "（当前使用）" : ""));
         }
-        int importIndex = labels.size();
-        labels.add("导入归档实验只读地图（发现 " + expMaps.size() + " 个）");
+        int newRoomIndex = labels.size();
+        labels.add("+ 扫描添加新房间");
 
         new MaterialAlertDialogBuilder(context)
-                .setTitle("地图管理")
+                .setTitle("房间空间管理")
                 .setItems(labels.toArray(new String[0]), (d, which) -> {
-                    if (which == importIndex) {
-                        showImportExperimentDialog(expMaps);
+                    if (which == newRoomIndex) {
+                        promptNewRoomName();
                     } else {
-                        showSingleMapActions(maps.get(which));
+                        showSingleRoomActions(maps.get(which));
                     }
                 })
                 .setNegativeButton("关闭", null)
                 .show();
     }
 
-    private void showSingleMapActions(SpatialMap map) {
+    private void showSingleRoomActions(SpatialMap map) {
         String[] actions = {
-                "切换为当前活动地图",
-                "重扫并升级版本（v" + map.coordinateVersion() + " → v" + (map.coordinateVersion() + 1) + "）",
-                "托管 Cloud Anchor（需要网络与 API Key）",
-                "解析已绑定的 Cloud Anchor"
+                "切换为当前房间",
+                "重新扫描更新该房间（家具变动后使用）"
         };
         new MaterialAlertDialogBuilder(context)
-                .setTitle(map.name() + " (v" + map.coordinateVersion() + ")")
+                .setTitle(map.name())
                 .setItems(actions, (d, which) -> {
-                    switch (which) {
-                        case 0 -> listener.onSelectMap(map);
-                        case 1 -> listener.onRescanMap(map);
-                        case 2 -> listener.onHostCloudAnchor(map);
-                        case 3 -> listener.onResolveCloudAnchor(map);
-                    }
+                    if (which == 0) listener.onSelectMap(map);
+                    else if (which == 1) listener.onRescanMap(map);
                 })
                 .setNegativeButton("取消", null)
                 .show();
     }
 
-    private void showImportExperimentDialog(List<ExperimentMapAdapter.ReadOnlyMapInfo> expMaps) {
-        if (expMaps.isEmpty()) {
-            new MaterialAlertDialogBuilder(context)
-                    .setTitle("导入归档实验只读地图")
-                    .setMessage("未在应用实验目录（experiments/*.bin）中发现只读地图文件。\n可将历史实验的 map.bin 放入应用外部文件目录的 experiments 文件夹后重试。")
-                    .setPositiveButton("确定", null)
-                    .show();
-            return;
+    public void promptNewRoomName() {
+        LinearLayout layout = new LinearLayout(context);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(UiKit.dp(context, 20), UiKit.dp(context, 10), UiKit.dp(context, 20), UiKit.dp(context, 10));
+
+        TextInputLayout field = new TextInputLayout(context);
+        field.setHint("房间名称（如：客厅、卧室、书房）");
+        TextInputEditText input = new TextInputEditText(context);
+        input.setText("客厅");
+        field.addView(input);
+        layout.addView(field);
+
+        HorizontalScrollView scroll = new HorizontalScrollView(context);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, UiKit.dp(context, 6), 0, 0);
+        for (String preset : new String[]{"客厅", "卧室", "书房", "厨房", "玄关", "储物间"}) {
+            com.google.android.material.button.MaterialButton chip =
+                    new com.google.android.material.button.MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
+            chip.setText(preset);
+            chip.setTextSize(12);
+            chip.setBackgroundColor(Color.rgb(236, 242, 252));
+            chip.setTextColor(Color.rgb(28, 92, 210));
+            chip.setOnClickListener(v -> {
+                input.setText(preset);
+                input.setSelection(preset.length());
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, UiKit.dp(context, 32));
+            lp.setMargins(0, 0, UiKit.dp(context, 6), 0);
+            row.addView(chip, lp);
         }
-        String[] names = new String[expMaps.size()];
-        for (int i = 0; i < expMaps.size(); i++) {
-            var info = expMaps.get(i);
-            names[i] = info.displayName() + "（" + (info.sizeBytes() / 1024) + " KB，只读）";
-        }
+        scroll.addView(row);
+        layout.addView(scroll);
+
         new MaterialAlertDialogBuilder(context)
-                .setTitle("选择只读实验地图导入")
-                .setItems(names, (d, which) -> listener.onImportExperimentMap(expMaps.get(which)))
+                .setTitle("建立房间空间记忆")
+                .setView(layout)
                 .setNegativeButton("取消", null)
+                .setPositiveButton("开始扫描", (d, w) -> {
+                    String name = input.getText() == null ? "我的房间" : input.getText().toString().trim();
+                    listener.onStartNewScan(name.isBlank() ? "我的房间" : name);
+                })
                 .show();
     }
 
-    private void showPermissionDialog() {
+    private void showPerformanceDialog() {
+        String[] modes = {
+                AppPreferences.MODE_AUTO,
+                AppPreferences.MODE_POWER_SAVER,
+                AppPreferences.MODE_HIGH_PERFORMANCE
+        };
+        String[] labels = {
+                "智能自动（推荐）· 流畅度与续航最佳平衡",
+                "省电模式 · 降低发热，适合长时间整理收纳",
+                "高性能模式 · 更快识别复杂房间环境"
+        };
+        int checked = 0;
+        String current = listener.performanceMode();
+        for (int i = 0; i < modes.length; i++) {
+            if (modes[i].equals(current)) { checked = i; break; }
+        }
+        final int[] selected = {checked};
+        new MaterialAlertDialogBuilder(context)
+                .setTitle("性能与省电模式")
+                .setSingleChoiceItems(labels, checked, (d, which) -> selected[0] = which)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("应用", (d, w) -> {
+                    listener.onSelectPerformanceMode(modes[selected[0]]);
+                    render();
+                })
+                .show();
+    }
+
+    private void showStorageAndBackupDialog() {
+        AppViewModel.UiState s = listener.currentState();
+        List<Location> locs = s != null ? s.data().locations() : List.of();
+        int itemCount = s != null ? s.data().items().size() : 0;
+        int roomCount = s != null ? s.data().maps().size() : 0;
+
+        List<Location> archived = new ArrayList<>();
+        for (Location l : locs) if (l.status == Location.Status.ARCHIVED) archived.add(l);
+
+        List<String> actions = new ArrayList<>();
+        actions.add("导出数据备份（本地 JSON 文件）");
+        actions.add("从备份恢复数据");
+        actions.add("清理冗余缓存空间（当前占用 " + UiKit.formatBytes(listener.storageBytes()) + "）");
+        int restoreIdx = -1;
+        if (!archived.isEmpty()) {
+            restoreIdx = actions.size();
+            actions.add("恢复已归档地点（共 " + archived.size() + " 个）");
+        }
+
+        final int finalRestoreIdx = restoreIdx;
+        new MaterialAlertDialogBuilder(context)
+                .setTitle("存储与备份（" + (locs.size() - archived.size()) + " 地点 · " + itemCount + " 物品 · " + roomCount + " 房间）")
+                .setItems(actions.toArray(new String[0]), (d, which) -> {
+                    if (which == 0) listener.onExportBackup();
+                    else if (which == 1) listener.onImportBackup();
+                    else if (which == 2) listener.onCleanCache();
+                    else if (which == finalRestoreIdx) {
+                        for (Location l : archived) listener.onRestoreLocation(l.id);
+                        Toast.makeText(context, "已恢复 " + archived.size() + " 个归档地点", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void showGuideAndPermissionDialog() {
         boolean hasCamera = context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
-        String status = "相机权限 (CAMERA)：" + (hasCamera ? "已授予" : "未授予")
-                + "\n网络权限 (INTERNET)：已配置"
-                + "\n网络连通状态：" + (listener.isOffline() ? "离线（仅本地模式）" : "在线")
-                + "\n\n" + (hasCamera ? "核心 AR 追踪与视觉建图权限均已就绪。" : "AR 叠加与空间建图需要相机权限，请授权。");
+        String msg = "相机权限：" + (hasCamera ? "已开启" : "未开启") + "\n"
+                + "隐私说明：所有房间记忆、实景照片与物品清单均保存在你的手机本地，完全支持离线使用。\n\n"
+                + "3 步快速上手：\n"
+                + "1. 建立空间：在 AR 页花 10 秒缓慢环顾房间，记住空间结构。\n"
+                + "2. 随手记录：对准抽屉或柜子点“记住这里”，一步保存物品与实景照片。\n"
+                + "3. 极速找物：在“找东西”页搜物品名，点“AR 找它”跟着箭头直达目标。";
 
         MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(context)
-                .setTitle("权限状态")
-                .setMessage(status);
+                .setTitle("权限与使用指南")
+                .setMessage(msg);
         if (!hasCamera) {
-            builder.setPositiveButton("立即申请", (d, w) -> listener.onRequestCameraPermission());
+            builder.setPositiveButton("开启相机权限", (d, w) -> listener.onRequestCameraPermission());
             builder.setNeutralButton("系统设置", (d, w) -> {
                 Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
                 intent.setData(Uri.fromParts("package", context.getPackageName(), null));
                 context.startActivity(intent);
             });
         } else {
-            builder.setPositiveButton("确定", null);
+            builder.setPositiveButton("知道了", null);
         }
         builder.show();
-    }
-
-    private void showStorageDialog() {
-        AppViewModel.UiState s = listener.currentState();
-        List<Location> locs = s != null ? s.data().locations() : List.of();
-        int itemCount = s != null ? s.data().items().size() : 0;
-        int mapCount = s != null ? s.data().maps().size() : 0;
-        int eventCount = s != null ? s.data().events().size() : 0;
-
-        List<Location> archived = new ArrayList<>();
-        for (Location l : locs) if (l.status == Location.Status.ARCHIVED) archived.add(l);
-
-        String msg = "本地数据库（Room / arfind.db）：\n"
-                + "· 有效地点：" + (locs.size() - archived.size()) + " 个\n"
-                + "· 已归档地点：" + archived.size() + " 个\n"
-                + "· 物品记录：" + itemCount + " 件\n"
-                + "· 空间地图：" + mapCount + " 张\n"
-                + "· 物品事件历史：" + eventCount + " 条";
-
-        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(context)
-                .setTitle("存储管理")
-                .setMessage(msg)
-                .setPositiveButton("刷新缓存", (d, w) -> listener.onRefreshStorage());
-
-        if (!archived.isEmpty()) {
-            builder.setNeutralButton("恢复归档地点 (" + archived.size() + ")", (d, w) -> {
-                for (Location l : archived) listener.onRestoreLocation(l.id);
-                Toast.makeText(context, "已恢复 " + archived.size() + " 个归档地点", Toast.LENGTH_SHORT).show();
-            });
-        }
-        builder.setNegativeButton("关闭", null).show();
-    }
-
-    private void showBackendDialog() {
-        LightGlueEngine.Backend[] backends = LightGlueEngine.Backend.values();
-        String[] labels = {
-                "CPU（通用默认回退）",
-                "XNNPACK（ARM CPU 浮点加速）",
-                "NNAPI（Android 神经网络接口）",
-                "QNN_GPU（高通 Adreno GPU 加速）"
-        };
-        int checked = 0;
-        LightGlueEngine.Backend current = listener.currentBackend();
-        for (int i = 0; i < backends.length; i++) {
-            if (backends[i] == current) { checked = i; break; }
-        }
-        final int[] selected = {checked};
-        new MaterialAlertDialogBuilder(context)
-                .setTitle("选择推理后端（持久化保存）")
-                .setSingleChoiceItems(labels, checked, (d, which) -> selected[0] = which)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("应用", (d, w) -> {
-                    listener.onSelectBackend(backends[selected[0]]);
-                    render();
-                })
-                .show();
-    }
-
-    private void showDiagnosticDialog() {
-        ArCoreApk.Availability arAvail = ArCoreApk.getInstance().checkAvailability(context);
-        boolean spOk = false, lgOk = false;
-        long spLen = 0, lgLen = 0;
-        try (var in = context.getAssets().open("models/superpoint_512.onnx")) {
-            spLen = in.available();
-            spOk = spLen > 100_000;
-        } catch (Exception ignored) {}
-        try (var in = context.getAssets().open("models/superpoint_lightglue.onnx")) {
-            lgLen = in.available();
-            lgOk = lgLen > 1_000_000;
-        } catch (Exception ignored) {}
-
-        AbsolutePoseService poses = listener.poseService();
-        AbsolutePoseService.Snapshot snap = poses.latest();
-        String abi = android.os.Build.SUPPORTED_ABIS.length > 0 ? android.os.Build.SUPPORTED_ABIS[0] : "unknown";
-
-        String diag = "1. ARCore 支持：" + arAvail.name() + "\n"
-                + "2. Cloud Anchor 配置：" + (BuildConfig.CLOUD_CONFIGURED ? "已配置 API Key" : "未配置（仅本地视觉定位）") + "\n"
-                + "3. 网络状态：" + (listener.isOffline() ? "离线" : "在线") + "\n"
-                + "4. 当前推理后端：" + listener.currentBackend().name() + "\n"
-                + "5. 模型资产检查：\n"
-                + "   - superpoint_512.onnx：" + (spOk ? "正常 (" + (spLen / 1024) + " KB)" : "缺失") + "\n"
-                + "   - superpoint_lightglue.onnx：" + (lgOk ? "正常 (" + (lgLen / 1024) + " KB)" : "缺失") + "\n"
-                + "6. 空间位姿服务：" + (poses.isRunning() ? "运行中" : "已停止") + "\n"
-                + "   - 最新位姿：" + (snap != null ? snap.status() + " (置信度 " + Math.round(snap.confidence() * 100) + "%)" : "暂无输入") + "\n"
-                + "7. 运行环境：Android API " + android.os.Build.VERSION.SDK_INT + " (" + abi + ")";
-
-        new MaterialAlertDialogBuilder(context)
-                .setTitle("系统诊断报告")
-                .setMessage(diag)
-                .setPositiveButton("确定", null)
-                .show();
     }
 }

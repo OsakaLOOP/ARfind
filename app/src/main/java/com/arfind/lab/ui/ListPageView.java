@@ -1,6 +1,7 @@
 package com.arfind.lab.ui;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.text.Editable;
@@ -8,6 +9,7 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
+import com.arfind.lab.data.ThumbnailStore;
 import com.arfind.lab.domain.Item;
 import com.arfind.lab.domain.Location;
 import com.arfind.lab.feature.AppViewModel;
@@ -20,7 +22,11 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 
 /**
- * 列表顶级页面：拆分固定搜索/筛选头部与动态内容区，避免输入搜索词时重建输入框导致失焦。
+ * 列表顶级页面：
+ * - 搜索时直接置顶展示匹配的物品卡片与一键“AR 找它”；
+ * - 新增“已取出”待归还快捷筛选；
+ * - 地点卡片展示实景缩略图，并提供一键“AR 找它”或“去标注”；
+ * - 首次空态提供开箱即用引导卡片（一键扫描房间或新建地点）。
  */
 public final class ListPageView {
     public interface Listener {
@@ -28,6 +34,8 @@ public final class ListPageView {
         void onFilterChanged(String filter);
         void onViewModeChanged(String mode);
         void onCreateLocation();
+        void onStartRoomScan();
+        void onNavigateLocation(Location location);
         void onRefresh();
         void onOpenDetails(Location location, List<Item> items);
         void onAddItem(String locationId);
@@ -36,18 +44,19 @@ public final class ListPageView {
     }
 
     private final Context context;
+    private final ThumbnailStore thumbnails;
     private final Listener listener;
     private final ScrollView root;
-    private final TextView offlineBanner;
-    private final TextView locMetric, locatedMetric, itemMetric, mapMetric;
+    private final TextView locMetric, itemMetric, takenMetric, roomMetric;
     private final TextInputEditText searchInput;
     private final Map<String, MaterialButton> viewButtons = new LinkedHashMap<>();
     private final Map<String, MaterialButton> filterButtons = new LinkedHashMap<>();
     private final LinearLayout itemsContainer;
     private boolean updatingSearchText;
 
-    public ListPageView(Context context, Listener listener) {
+    public ListPageView(Context context, ThumbnailStore thumbnails, Listener listener) {
         this.context = context;
+        this.thumbnails = thumbnails;
         this.listener = listener;
 
         root = new ScrollView(context);
@@ -55,38 +64,31 @@ public final class ListPageView {
 
         LinearLayout container = new LinearLayout(context);
         container.setOrientation(LinearLayout.VERTICAL);
-        container.setPadding(UiKit.dp(context, 20), UiKit.dp(context, 18), UiKit.dp(context, 20), UiKit.dp(context, 16));
+        container.setPadding(UiKit.dp(context, 18), UiKit.dp(context, 18), UiKit.dp(context, 18), UiKit.dp(context, 16));
 
-        // 1. 离线横幅
-        offlineBanner = UiKit.offlineBanner(context);
-        offlineBanner.setVisibility(View.GONE);
-        LinearLayout.LayoutParams obLp = new LinearLayout.LayoutParams(-1, -2);
-        obLp.setMargins(0, 0, 0, UiKit.dp(context, 10));
-        container.addView(offlineBanner, obLp);
-
-        // 2. 标题与说明
-        TextView title = UiKit.text(context, "我的空间", 26);
+        // 1. 标题与说明
+        TextView title = UiKit.text(context, "找东西", 26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         container.addView(title);
-        TextView subtitle = UiKit.text(context, "长期记录收纳地点与物品", 14);
-        subtitle.setTextColor(Color.rgb(100, 105, 110));
+        TextView subtitle = UiKit.text(context, "搜索物品名即可一键 AR 导航定位", 13);
+        subtitle.setTextColor(Color.rgb(100, 108, 118));
         container.addView(subtitle);
 
-        // 3. 统计指标栏（仅统计未归档有效地点）
+        // 2. 实用摘要指标栏（收纳点 / 物品 / 已取出 / 房间）
         LinearLayout metrics = UiKit.row(context);
-        locMetric = metricCard("地点");
-        locatedMetric = metricCard("已定位");
+        locMetric = metricCard("收纳点");
         itemMetric = metricCard("物品");
-        mapMetric = metricCard("地图");
+        takenMetric = metricCard("已取出");
+        roomMetric = metricCard("房间");
         metrics.addView(locMetric);
-        metrics.addView(locatedMetric);
         metrics.addView(itemMetric);
-        metrics.addView(mapMetric);
+        metrics.addView(takenMetric);
+        metrics.addView(roomMetric);
         container.addView(metrics);
 
-        // 4. 持久搜索框（不随数据刷新销毁）
+        // 3. 持久搜索框
         TextInputLayout search = new TextInputLayout(context);
-        search.setHint("搜索地点或物品名称");
+        search.setHint("搜物品或收纳地点（如：护照、剪刀、抽屉）");
         searchInput = new TextInputEditText(context);
         searchInput.setSingleLine();
         searchInput.addTextChangedListener(new TextWatcher() {
@@ -101,49 +103,55 @@ public final class ListPageView {
         search.addView(searchInput);
         container.addView(search, new LinearLayout.LayoutParams(-1, UiKit.dp(context, 62)));
 
-        // 5. 视图模式切换
+        // 4. 视图模式切换
         LinearLayout viewRow = UiKit.row(context);
-        String[][] viewModes = {{"文件夹", "FOLDERS"}, {"时间线", "TIMELINE"}, {"紧凑网格", "GRID"}};
+        String[][] viewModes = {{"卡片", "FOLDERS"}, {"时间线", "TIMELINE"}, {"网格", "GRID"}};
         for (String[] pair : viewModes) {
             MaterialButton b = new MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
             b.setText(pair[0]);
             b.setTextSize(13);
             b.setOnClickListener(v -> listener.onViewModeChanged(pair[1]));
             viewButtons.put(pair[1], b);
-            viewRow.addView(b, new LinearLayout.LayoutParams(0, UiKit.dp(context, 42), 1.0f));
+            viewRow.addView(b, new LinearLayout.LayoutParams(0, UiKit.dp(context, 40), 1.0f));
         }
         container.addView(viewRow);
 
-        // 6. 状态筛选栏
+        // 5. 状态筛选栏（含“已取出”待归还筛选）
         HorizontalScrollView filterScroll = new HorizontalScrollView(context);
         filterScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout filterRow = new LinearLayout(context);
         filterRow.setOrientation(LinearLayout.HORIZONTAL);
         filterRow.setPadding(0, UiKit.dp(context, 4), 0, UiKit.dp(context, 6));
-        String[][] filters = {{"全部", "ALL"}, {"草稿", "DRAFT"}, {"已定位", "LOCATED"}, {"需更新", "NEEDS_RELOCALIZATION"}};
+        String[][] filters = {
+                {"全部", "ALL"},
+                {"已定位", "LOCATED"},
+                {"已取出", "TAKEN"},
+                {"待标注", "DRAFT"},
+                {"需校准", "NEEDS_RELOCALIZATION"}
+        };
         for (String[] f : filters) {
             MaterialButton fb = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
             fb.setText(f[0]);
             fb.setTextSize(12);
             fb.setOnClickListener(v -> listener.onFilterChanged(f[1]));
             filterButtons.put(f[1], fb);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, UiKit.dp(context, 38));
-            lp.setMargins(0, 0, UiKit.dp(context, 8), 0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, UiKit.dp(context, 36));
+            lp.setMargins(0, 0, UiKit.dp(context, 6), 0);
             filterRow.addView(fb, lp);
         }
         filterScroll.addView(filterRow);
         container.addView(filterScroll, new LinearLayout.LayoutParams(-1, -2));
 
-        // 7. 新建地点按钮
+        // 6. 快捷操作行：新建收纳地点
         MaterialButton add = new MaterialButton(context);
-        add.setText("新建地点");
+        add.setText("新建收纳地点");
         add.setIconResource(android.R.drawable.ic_input_add);
         add.setOnClickListener(v -> listener.onCreateLocation());
-        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(-1, UiKit.dp(context, 48));
-        addLp.setMargins(0, UiKit.dp(context, 4), 0, UiKit.dp(context, 10));
+        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(-1, UiKit.dp(context, 46));
+        addLp.setMargins(0, UiKit.dp(context, 2), 0, UiKit.dp(context, 10));
         container.addView(add, addLp);
 
-        // 8. 动态内容区
+        // 7. 动态内容区
         itemsContainer = new LinearLayout(context);
         itemsContainer.setOrientation(LinearLayout.VERTICAL);
         container.addView(itemsContainer, new LinearLayout.LayoutParams(-1, -2));
@@ -153,26 +161,24 @@ public final class ListPageView {
 
     public View view() { return root; }
 
-    public void setOffline(boolean offline) {
-        offlineBanner.setVisibility(offline ? View.VISIBLE : View.GONE);
-    }
-
     public void render(AppViewModel.UiState s) {
         if (s == null) return;
 
-        // 统计有效（未归档）地点、已定位地点、物品与地图数量
-        int activeLocs = 0, locatedLocs = 0;
+        int activeLocs = 0;
+        Map<String, Location> locMap = new HashMap<>();
         for (Location l : s.data().locations()) {
-            if (l.status == Location.Status.ARCHIVED) continue;
-            activeLocs++;
-            if (l.status == Location.Status.LOCATED) locatedLocs++;
+            locMap.put(l.id, l);
+            if (l.status != Location.Status.ARCHIVED) activeLocs++;
         }
-        locMetric.setText(activeLocs + "\n地点");
-        locatedMetric.setText(locatedLocs + "\n已定位");
+        int takenCount = 0;
+        for (Item it : s.data().items()) {
+            if ("TAKEN".equals(it.status())) takenCount++;
+        }
+        locMetric.setText(activeLocs + "\n收纳点");
         itemMetric.setText(s.data().items().size() + "\n物品");
-        mapMetric.setText(s.data().maps().size() + "\n地图");
+        takenMetric.setText(takenCount + "\n已取出");
+        roomMetric.setText(s.data().maps().size() + "\n房间");
 
-        // 同步搜索词但不破坏输入焦点
         String desiredQuery = s.query() == null ? "" : s.query();
         String currentText = searchInput.getText() == null ? "" : searchInput.getText().toString();
         if (!desiredQuery.equals(currentText)) {
@@ -182,7 +188,6 @@ public final class ListPageView {
             updatingSearchText = false;
         }
 
-        // 高亮视图模式和筛选按钮
         String currentView = s.view() == null ? "FOLDERS" : s.view();
         for (var entry : viewButtons.entrySet()) {
             boolean selected = entry.getKey().equals(currentView);
@@ -204,14 +209,14 @@ public final class ListPageView {
         itemsContainer.removeAllViews();
 
         if (s.loading()) {
-            TextView loading = UiKit.text(context, "正在加载数据…", 15);
+            TextView loading = UiKit.text(context, "正在加载…", 15);
             loading.setGravity(Gravity.CENTER);
             loading.setPadding(0, UiKit.dp(context, 24), 0, UiKit.dp(context, 24));
             itemsContainer.addView(loading);
             return;
         }
         if (s.error() != null) {
-            TextView err = UiKit.text(context, "加载失败：" + s.error(), 15);
+            TextView err = UiKit.text(context, "加载遇到问题：" + s.error(), 14);
             err.setTextColor(Color.rgb(180, 40, 40));
             itemsContainer.addView(err);
             MaterialButton retry = new MaterialButton(context);
@@ -223,8 +228,41 @@ public final class ListPageView {
 
         String q = desiredQuery.toLowerCase(Locale.ROOT).trim();
         Map<String, List<Item>> itemsByLoc = new HashMap<>();
+        List<Item> matchedItems = new ArrayList<>();
         for (Item item : s.data().items()) {
             itemsByLoc.computeIfAbsent(item.locationId(), k -> new ArrayList<>()).add(item);
+            Location parent = locMap.get(item.locationId());
+            if (parent == null || parent.status == Location.Status.ARCHIVED) continue;
+            if ("TAKEN".equals(currentFilter)) {
+                if ("TAKEN".equals(item.status()) && (q.isEmpty() || item.name().toLowerCase(Locale.ROOT).contains(q))) {
+                    matchedItems.add(item);
+                }
+            } else if (!q.isEmpty() && (item.name().toLowerCase(Locale.ROOT).contains(q)
+                    || (item.metadata() != null && item.metadata().toLowerCase(Locale.ROOT).contains(q)))) {
+                matchedItems.add(item);
+            }
+        }
+
+        // 1. “已取出”筛选或关键词搜索命中物品时，直接置顶展示物品卡片 + 一键“AR 找它”
+        if (!matchedItems.isEmpty()) {
+            TextView secTitle = UiKit.text(context,
+                    "TAKEN".equals(currentFilter) ? "已取出待归还 (" + matchedItems.size() + ")" : "找到的物品 (" + matchedItems.size() + ")",
+                    15);
+            secTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            secTitle.setPadding(0, UiKit.dp(context, 4), 0, UiKit.dp(context, 6));
+            itemsContainer.addView(secTitle);
+            for (Item it : matchedItems) {
+                Location parent = locMap.get(it.locationId());
+                if (parent != null) itemsContainer.addView(buildDirectItemCard(it, parent));
+            }
+            if ("TAKEN".equals(currentFilter)) return;
+        } else if ("TAKEN".equals(currentFilter)) {
+            TextView empty = UiKit.text(context, "所有物品都在原位，没有未归还的物品。", 14);
+            empty.setTextColor(Color.GRAY);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, UiKit.dp(context, 28), 0, UiKit.dp(context, 28));
+            itemsContainer.addView(empty);
+            return;
         }
 
         List<Location> filtered = new ArrayList<>();
@@ -242,14 +280,15 @@ public final class ListPageView {
         }
 
         if (filtered.isEmpty()) {
-            TextView empty = UiKit.text(context,
-                    q.isEmpty() && "ALL".equals(currentFilter)
-                            ? "当前暂无收纳地点，点击上方“新建地点”开始记录。"
-                            : "没有找到符合条件的地点或物品。", 15);
-            empty.setTextColor(Color.GRAY);
-            empty.setGravity(Gravity.CENTER);
-            empty.setPadding(0, UiKit.dp(context, 30), 0, UiKit.dp(context, 30));
-            itemsContainer.addView(empty);
+            if (q.isEmpty() && "ALL".equals(currentFilter) && activeLocs == 0) {
+                itemsContainer.addView(buildOnboardingCard(s.data().maps().isEmpty()));
+            } else {
+                TextView empty = UiKit.text(context, "没有找到符合条件的地点或物品。", 14);
+                empty.setTextColor(Color.GRAY);
+                empty.setGravity(Gravity.CENTER);
+                empty.setPadding(0, UiKit.dp(context, 28), 0, UiKit.dp(context, 28));
+                itemsContainer.addView(empty);
+            }
             return;
         }
 
@@ -260,53 +299,143 @@ public final class ListPageView {
         }
     }
 
+    private View buildDirectItemCard(Item item, Location parent) {
+        MaterialCardView card = cardSurface();
+        LinearLayout row = UiKit.row(context);
+        row.setPadding(UiKit.dp(context, 12), UiKit.dp(context, 10), UiKit.dp(context, 12), UiKit.dp(context, 10));
+
+        Bitmap thumb = thumbnails != null ? thumbnails.load(parent.coverImageUri) : null;
+        if (thumb != null) {
+            ImageView iv = UiKit.thumbnailView(context, thumb, 48, 48);
+            LinearLayout.LayoutParams ilp = (LinearLayout.LayoutParams) iv.getLayoutParams();
+            ilp.setMargins(0, 0, UiKit.dp(context, 10), 0);
+            row.addView(iv);
+        }
+
+        LinearLayout info = new LinearLayout(context);
+        info.setOrientation(LinearLayout.VERTICAL);
+        boolean taken = "TAKEN".equals(item.status());
+        TextView name = UiKit.text(context, item.name() + (taken ? "（已取出）" : ""), 15);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setTextColor(taken ? Color.rgb(195, 82, 22) : Color.rgb(24, 28, 32));
+        info.addView(name);
+
+        TextView loc = UiKit.text(context, "存放在：" + parent.name, 12);
+        loc.setTextColor(Color.rgb(95, 104, 114));
+        info.addView(loc);
+        row.addView(info, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        MaterialButton toggle = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
+        toggle.setText(taken ? "放回" : "取出");
+        toggle.setTextSize(12);
+        toggle.setOnClickListener(v -> listener.onToggleItem(item));
+        row.addView(toggle, new LinearLayout.LayoutParams(-2, UiKit.dp(context, 34)));
+
+        MaterialButton findBtn = new MaterialButton(context);
+        findBtn.setText(parent.status == Location.Status.LOCATED ? "AR 找它" : "去标注");
+        findBtn.setTextSize(12);
+        findBtn.setOnClickListener(v -> listener.onNavigateLocation(parent));
+        row.addView(findBtn, new LinearLayout.LayoutParams(-2, UiKit.dp(context, 34)));
+
+        card.addView(row);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, 0, 0, UiKit.dp(context, 8));
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    private View buildOnboardingCard(boolean noRooms) {
+        MaterialCardView card = cardSurface();
+        card.setCardBackgroundColor(Color.rgb(240, 246, 255));
+        card.setStrokeColor(Color.rgb(185, 212, 252));
+        LinearLayout box = new LinearLayout(context);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(UiKit.dp(context, 18), UiKit.dp(context, 16), UiKit.dp(context, 18), UiKit.dp(context, 16));
+
+        TextView title = UiKit.text(context, "开始记住你的收纳空间", 17);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title);
+
+        TextView desc = UiKit.text(context,
+                noRooms
+                        ? "1. 扫描你的房间建立空间记忆（约 10 秒）\n2. 在 AR 中对准抽屉或柜子一步放入物品\n3. 以后搜物品名就能用 AR 箭头直接带你找到"
+                        : "你已建立房间记忆，现在可以切到 AR 对准抽屉记住物品，或先在这里新建收纳地点。",
+                13);
+        desc.setTextColor(Color.rgb(70, 82, 96));
+        desc.setPadding(0, UiKit.dp(context, 6), 0, UiKit.dp(context, 12));
+        box.addView(desc);
+
+        LinearLayout row = UiKit.row(context);
+        if (noRooms) {
+            MaterialButton scanBtn = new MaterialButton(context);
+            scanBtn.setText("立即扫描房间");
+            scanBtn.setOnClickListener(v -> listener.onStartRoomScan());
+            row.addView(scanBtn, new LinearLayout.LayoutParams(0, UiKit.dp(context, 42), 1f));
+        }
+        MaterialButton addBtn = new MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        addBtn.setText("新建收纳地点");
+        addBtn.setOnClickListener(v -> listener.onCreateLocation());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, UiKit.dp(context, 42), 1f);
+        if (noRooms) lp.setMargins(UiKit.dp(context, 8), 0, 0, 0);
+        row.addView(addBtn, lp);
+        box.addView(row);
+
+        card.addView(box);
+        return card;
+    }
+
     private void renderFolders(List<Location> locations, Map<String, List<Item>> itemsByLoc) {
         for (Location l : locations) {
             MaterialCardView card = cardSurface();
             LinearLayout box = new LinearLayout(context);
             box.setOrientation(LinearLayout.VERTICAL);
-            box.setPadding(UiKit.dp(context, 16), UiKit.dp(context, 14), UiKit.dp(context, 16), UiKit.dp(context, 14));
+            box.setPadding(UiKit.dp(context, 14), UiKit.dp(context, 12), UiKit.dp(context, 14), UiKit.dp(context, 12));
 
-            LinearLayout header = UiKit.row(context);
-            TextView title = UiKit.text(context, l.name, 18);
-            title.setTypeface(Typeface.DEFAULT_BOLD);
-            header.addView(title, new LinearLayout.LayoutParams(0, -2, 1.0f));
-
-            TextView badge = UiKit.text(context, UiKit.statusLabel(l), 12);
-            badge.setTextColor(UiKit.statusColor(l));
-            badge.setBackgroundColor(UiKit.statusBgColor(l));
-            badge.setPadding(UiKit.dp(context, 8), UiKit.dp(context, 3), UiKit.dp(context, 8), UiKit.dp(context, 3));
-            header.addView(badge);
-            box.addView(header);
-
-            if (l.metadata != null && !l.metadata.isBlank()) {
-                TextView note = UiKit.text(context, l.metadata, 13);
-                note.setTextColor(Color.rgb(120, 125, 130));
-                box.addView(note);
+            LinearLayout topRow = UiKit.row(context);
+            Bitmap thumb = thumbnails != null ? thumbnails.load(l.coverImageUri) : null;
+            if (thumb != null) {
+                ImageView iv = UiKit.thumbnailView(context, thumb, 54, 54);
+                LinearLayout.LayoutParams ilp = (LinearLayout.LayoutParams) iv.getLayoutParams();
+                ilp.setMargins(0, 0, UiKit.dp(context, 12), 0);
+                topRow.addView(iv);
             }
 
-            List<Item> items = itemsByLoc.getOrDefault(l.id, List.of());
-            TextView itemsTitle = UiKit.text(context, "收纳物品 (" + items.size() + ")：", 13);
-            itemsTitle.setTextColor(Color.rgb(100, 105, 110));
-            box.addView(itemsTitle);
+            LinearLayout headCol = new LinearLayout(context);
+            headCol.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout titleLine = UiKit.row(context);
+            TextView title = UiKit.text(context, l.name, 17);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            titleLine.addView(title, new LinearLayout.LayoutParams(0, -2, 1.0f));
 
-            if (items.isEmpty()) {
-                TextView none = UiKit.text(context, "暂无物品，点击下方按钮添加", 12);
-                none.setTextColor(Color.GRAY);
-                box.addView(none);
-            } else {
+            TextView badge = UiKit.text(context, UiKit.statusLabel(l), 11);
+            badge.setTextColor(UiKit.statusColor(l));
+            badge.setBackgroundColor(UiKit.statusBgColor(l));
+            badge.setPadding(UiKit.dp(context, 8), UiKit.dp(context, 2), UiKit.dp(context, 8), UiKit.dp(context, 2));
+            titleLine.addView(badge);
+            headCol.addView(titleLine);
+
+            if (l.metadata != null && !l.metadata.isBlank()) {
+                TextView note = UiKit.text(context, l.metadata, 12);
+                note.setTextColor(Color.rgb(115, 122, 130));
+                headCol.addView(note);
+            }
+            topRow.addView(headCol, new LinearLayout.LayoutParams(0, -2, 1.0f));
+            box.addView(topRow);
+
+            List<Item> items = itemsByLoc.getOrDefault(l.id, List.of());
+            if (!items.isEmpty()) {
                 LinearLayout flow = new LinearLayout(context);
                 flow.setOrientation(LinearLayout.HORIZONTAL);
                 flow.setPadding(0, UiKit.dp(context, 4), 0, UiKit.dp(context, 4));
                 for (Item it : items) {
                     MaterialButton chip = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
                     boolean taken = "TAKEN".equals(it.status());
-                    chip.setText((taken ? "[已取用] " : "[在库] ") + it.name());
+                    chip.setText((taken ? "已取出 · " : "") + it.name());
                     chip.setTextSize(11);
                     chip.setBackgroundColor(taken ? Color.rgb(255, 240, 230) : Color.rgb(235, 248, 238));
-                    chip.setTextColor(taken ? Color.rgb(200, 80, 20) : Color.rgb(30, 140, 60));
+                    chip.setTextColor(taken ? Color.rgb(195, 82, 22) : Color.rgb(28, 136, 58));
                     chip.setOnClickListener(v -> listener.onToggleItem(it));
-                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, UiKit.dp(context, 34));
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, UiKit.dp(context, 32));
                     clp.setMargins(0, 0, UiKit.dp(context, 6), 0);
                     flow.addView(chip, clp);
                 }
@@ -317,24 +446,32 @@ public final class ListPageView {
             }
 
             LinearLayout actions = UiKit.row(context);
+            MaterialButton navBtn = new MaterialButton(context);
+            navBtn.setText(l.status == Location.Status.LOCATED ? "AR 找它" : "去标注");
+            navBtn.setTextSize(12);
+            navBtn.setOnClickListener(v -> listener.onNavigateLocation(l));
+            actions.addView(navBtn, new LinearLayout.LayoutParams(0, UiKit.dp(context, 36), 1.0f));
+
             MaterialButton addBtn = new MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
-            addBtn.setText("添加物品");
+            addBtn.setText("放物品");
             addBtn.setTextSize(12);
             addBtn.setOnClickListener(v -> listener.onAddItem(l.id));
-            actions.addView(addBtn, new LinearLayout.LayoutParams(0, UiKit.dp(context, 38), 1.0f));
+            LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(0, UiKit.dp(context, 36), 1.0f);
+            aLp.setMargins(UiKit.dp(context, 6), 0, 0, 0);
+            actions.addView(addBtn, aLp);
 
             MaterialButton archiveBtn = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
             archiveBtn.setText("归档");
             archiveBtn.setTextSize(12);
-            archiveBtn.setTextColor(Color.rgb(160, 40, 40));
+            archiveBtn.setTextColor(Color.rgb(160, 50, 50));
             archiveBtn.setOnClickListener(v -> confirmArchive(l));
-            actions.addView(archiveBtn, new LinearLayout.LayoutParams(-2, UiKit.dp(context, 38)));
+            actions.addView(archiveBtn, new LinearLayout.LayoutParams(-2, UiKit.dp(context, 36)));
             box.addView(actions);
 
             card.addView(box);
             card.setOnClickListener(v -> listener.onOpenDetails(l, items));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-            lp.setMargins(0, 0, 0, UiKit.dp(context, 12));
+            lp.setMargins(0, 0, 0, UiKit.dp(context, 10));
             itemsContainer.addView(card, lp);
         }
     }
@@ -375,23 +512,22 @@ public final class ListPageView {
             box.addView(title);
 
             List<Item> items = itemsByLoc.getOrDefault(l.id, List.of());
-            TextView summary = UiKit.text(context, "状态: " + UiKit.statusLabel(l) + " · 物品: " + items.size() + " 件", 13);
+            TextView summary = UiKit.text(context, UiKit.statusLabel(l) + " · " + items.size() + " 件物品", 13);
             summary.setTextColor(Color.rgb(80, 85, 90));
             box.addView(summary);
 
             LinearLayout actions = UiKit.row(context);
+            MaterialButton navBtn = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
+            navBtn.setText(l.status == Location.Status.LOCATED ? "AR 找它" : "去标注");
+            navBtn.setTextSize(12);
+            navBtn.setOnClickListener(v -> listener.onNavigateLocation(l));
+            actions.addView(navBtn);
+
             MaterialButton addBtn = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
-            addBtn.setText("添加物品");
+            addBtn.setText("放物品");
             addBtn.setTextSize(12);
             addBtn.setOnClickListener(v -> listener.onAddItem(l.id));
             actions.addView(addBtn);
-
-            MaterialButton archiveBtn = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
-            archiveBtn.setText("归档");
-            archiveBtn.setTextSize(12);
-            archiveBtn.setTextColor(Color.rgb(160, 40, 40));
-            archiveBtn.setOnClickListener(v -> confirmArchive(l));
-            actions.addView(archiveBtn);
             box.addView(actions);
 
             card.addView(box);
@@ -439,23 +575,22 @@ public final class ListPageView {
         badge.setTextColor(UiKit.statusColor(l));
         box.addView(badge);
 
-        TextView count = UiKit.text(context, "物品: " + items.size() + " 件", 12);
+        TextView count = UiKit.text(context, items.size() + " 件物品", 12);
         count.setTextColor(Color.rgb(100, 105, 110));
         box.addView(count);
 
         LinearLayout actions = UiKit.row(context);
+        MaterialButton navBtn = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
+        navBtn.setText(l.status == Location.Status.LOCATED ? "AR 找它" : "标注");
+        navBtn.setTextSize(11);
+        navBtn.setOnClickListener(v -> listener.onNavigateLocation(l));
+        actions.addView(navBtn, new LinearLayout.LayoutParams(0, UiKit.dp(context, 34), 1.0f));
+
         MaterialButton addBtn = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
-        addBtn.setText("添加");
+        addBtn.setText("放物品");
         addBtn.setTextSize(11);
         addBtn.setOnClickListener(v -> listener.onAddItem(l.id));
         actions.addView(addBtn, new LinearLayout.LayoutParams(0, UiKit.dp(context, 34), 1.0f));
-
-        MaterialButton arcBtn = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
-        arcBtn.setText("归档");
-        arcBtn.setTextSize(11);
-        arcBtn.setTextColor(Color.rgb(160, 40, 40));
-        arcBtn.setOnClickListener(v -> confirmArchive(l));
-        actions.addView(arcBtn, new LinearLayout.LayoutParams(0, UiKit.dp(context, 34), 1.0f));
         box.addView(actions);
 
         card.addView(box);
@@ -465,8 +600,8 @@ public final class ListPageView {
 
     private void confirmArchive(Location l) {
         new MaterialAlertDialogBuilder(context)
-                .setTitle("确认归档")
-                .setMessage("确定要归档地点“" + l.name + "”吗？归档后可在“我的 -> 存储管理”中恢复。")
+                .setTitle("归档收纳地点")
+                .setMessage("归档后“" + l.name + "”将隐藏，随时可在“我的 → 存储与备份”中恢复。")
                 .setPositiveButton("归档", (d, w) -> listener.onArchiveLocation(l))
                 .setNegativeButton("取消", null)
                 .show();
@@ -476,7 +611,7 @@ public final class ListPageView {
         MaterialCardView card = new MaterialCardView(context);
         card.setRadius(UiKit.dp(context, 12));
         card.setCardBackgroundColor(Color.WHITE);
-        card.setStrokeColor(Color.rgb(230, 233, 236));
+        card.setStrokeColor(Color.rgb(230, 233, 238));
         card.setStrokeWidth(UiKit.dp(context, 1));
         return card;
     }
@@ -485,7 +620,7 @@ public final class ListPageView {
         TextView t = UiKit.text(context, "0\n" + label, 13);
         t.setGravity(Gravity.CENTER);
         t.setBackgroundColor(Color.WHITE);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, UiKit.dp(context, 56), 1.0f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, UiKit.dp(context, 54), 1.0f);
         lp.setMargins(UiKit.dp(context, 2), 0, UiKit.dp(context, 2), 0);
         t.setLayoutParams(lp);
         return t;

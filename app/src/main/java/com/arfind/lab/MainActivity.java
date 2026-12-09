@@ -1,13 +1,9 @@
 package com.arfind.lab;
 
 import android.Manifest;
-import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -18,7 +14,7 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.lifecycle.ViewModelProvider;
-import com.arfind.lab.data.ExperimentMapAdapter;
+import com.arfind.lab.data.CatalogBackup;
 import com.arfind.lab.domain.Item;
 import com.arfind.lab.domain.ItemEvent;
 import com.arfind.lab.domain.Location;
@@ -30,18 +26,23 @@ import com.arfind.lab.feature.VisualCoordinator;
 import com.arfind.lab.spatial.AbsolutePoseService;
 import com.arfind.lab.spatial.Transform;
 import com.arfind.lab.ui.*;
-import com.arfind.lab.vision.LightGlueEngine;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.color.DynamicColors;
-import java.util.List;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.*;
 
 /**
- * 应用主壳层 Activity：协调三级导航、生命周期、权限与网络状态，并将界面委托给 com.arfind.lab.ui 分层视图。
+ * 应用主壳层 Activity：
+ * - 启动自动恢复上次使用的房间空间并后台静默预热视觉引擎（开箱即用）；
+ * - 串联“找东西”列表、一步随手记录 + 实景缩略图、Precision Finding 精密寻物与本地 JSON 备份恢复。
  */
 public final class MainActivity extends AppCompatActivity {
     private static final int REQ_CAMERA = 42;
     private static final int TAB_LIST = 1, TAB_AR = 2, TAB_MINE = 3;
 
+    private AppGraph graph;
     private AppViewModel model;
     private AbsolutePoseService poseService;
     private ArSessionController ar;
@@ -53,16 +54,14 @@ public final class MainActivity extends AppCompatActivity {
     private MinePageView minePage;
 
     private int currentTab = TAB_LIST;
-    private boolean offline;
-    private ConnectivityManager connectivityManager;
-    private ConnectivityManager.NetworkCallback networkCallback;
+    private boolean autoMapRestored;
 
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
         DynamicColors.applyToActivityIfAvailable(this);
 
-        AppGraph graph = AppGraph.get(this);
+        graph = AppGraph.get(this);
         poseService = new AbsolutePoseService();
         poseService.start();
 
@@ -74,10 +73,13 @@ public final class MainActivity extends AppCompatActivity {
 
         buildShell();
         setupCallbacks();
-        setupNetworkMonitor();
+
+        // 后台静默预热视觉模型，消除首次识别冷启动卡顿
+        visual.warmUp();
 
         model.state().observe(this, s -> {
             if (s != null) {
+                autoRestoreLastRoomIfNeeded(s.data().maps());
                 listPage.render(s);
                 arPage.setCatalogState(s);
                 if (currentTab == TAB_MINE) minePage.render();
@@ -85,21 +87,42 @@ public final class MainActivity extends AppCompatActivity {
         });
     }
 
+    private void autoRestoreLastRoomIfNeeded(List<SpatialMap> maps) {
+        if (autoMapRestored || maps == null || maps.isEmpty() || visual.scanning()) return;
+        String lastId = graph.preferences.lastActiveMapId();
+        SpatialMap target = null;
+        if (lastId != null) {
+            for (SpatialMap m : maps) {
+                if (lastId.equals(m.id())) {
+                    target = m;
+                    break;
+                }
+            }
+        }
+        if (target == null) {
+            target = maps.get(0);
+        }
+        autoMapRestored = true;
+        visual.select(target);
+    }
+
     private void buildShell() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.rgb(248, 249, 250));
+        root.setBackgroundColor(Color.rgb(248, 249, 251));
 
         FrameLayout pages = new FrameLayout(this);
 
-        listPage = new ListPageView(this, new ListPageView.Listener() {
+        listPage = new ListPageView(this, graph.thumbnails, new ListPageView.Listener() {
             @Override public void onQueryChanged(String query) { model.setQuery(query); }
             @Override public void onFilterChanged(String filter) { model.setFilter(filter); }
             @Override public void onViewModeChanged(String mode) { model.setView(mode); }
             @Override public void onCreateLocation() {
-                CatalogDialogs.showCreateLocation(MainActivity.this, "新建地点",
+                CatalogDialogs.showCreateLocation(MainActivity.this, "新建收纳地点",
                         (name, note) -> model.createLocation(name, note));
             }
+            @Override public void onStartRoomScan() { minePage.promptNewRoomName(); }
+            @Override public void onNavigateLocation(Location loc) { startNavigateOrRelocate(loc); }
             @Override public void onRefresh() { model.refresh(); }
             @Override public void onOpenDetails(Location location, List<Item> items) { openLocationDetails(location, items); }
             @Override public void onAddItem(String locationId) {
@@ -108,33 +131,32 @@ public final class MainActivity extends AppCompatActivity {
             @Override public void onToggleItem(Item item) {
                 boolean wasTaken = "TAKEN".equals(item.status());
                 model.toggleItem(item.id());
-                Toast.makeText(MainActivity.this, item.name() + (wasTaken ? " 已归还" : " 已取用"), Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, item.name() + (wasTaken ? " 已放回原处" : " 已标记为取出"), Toast.LENGTH_SHORT).show();
             }
             @Override public void onArchiveLocation(Location location) { model.archive(location.id); }
         });
         pages.addView(listPage.view(), new FrameLayout.LayoutParams(-1, -1));
 
-        arPage = new ArPageView(this, ar.createView(), new ArPageView.Listener() {
-            @Override public void onCreateAtCrosshair() { createOrRelocateAtCrosshair(null); }
-            @Override public void onRelocateAtCrosshair(Location target) { createOrRelocateAtCrosshair(target); }
-            @Override public void onStartNavigation(Location target) {
-                if (target.status != Location.Status.LOCATED || target.mapFromLocation == null) {
-                    Toast.makeText(MainActivity.this, "该地点尚未定位，请先在 AR 中定位", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                arPage.setNavigatingTarget(target);
-            }
+        arPage = new ArPageView(this, ar.createView(), graph.thumbnails, new ArPageView.Listener() {
+            @Override public void onQuickCaptureAtCrosshair() { quickCaptureAtCrosshair(); }
+            @Override public void onRelocateAtCrosshair(Location target) { relocateExistingAtCrosshair(target); }
+            @Override public void onStartNavigation(Location target) { startNavigateOrRelocate(target); }
             @Override public void onStopNavigation() { arPage.setNavigatingTarget(null); }
             @Override public void onOpenLocationDetails(Location location, List<Item> items) { openLocationDetails(location, items); }
             @Override public void onAddItem(String locationId) {
                 CatalogDialogs.showAddItem(MainActivity.this, (name, note) -> model.addItem(locationId, name, note));
             }
             @Override public void onToggleItem(Item item) { model.toggleItem(item.id()); }
+            @Override public void onQuickStartScan() { minePage.promptNewRoomName(); }
             @Override public void onFinishScan() { finishMapScan(); }
             @Override public void onCancelScan() {
                 visual.cancelScan();
                 ar.clearScanAnchors();
                 Toast.makeText(MainActivity.this, "已取消扫描", Toast.LENGTH_SHORT).show();
+            }
+            @Override public void onRecalibrate() {
+                poseService.resetReference();
+                Toast.makeText(MainActivity.this, "正在重新识别当前房间，请缓慢环顾四周", Toast.LENGTH_SHORT).show();
             }
             @Override public void onRequestCameraPermission() {
                 requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
@@ -150,90 +172,38 @@ public final class MainActivity extends AppCompatActivity {
 
         minePage = new MinePageView(this, new MinePageView.Listener() {
             @Override public AppViewModel.UiState currentState() { return model.state().getValue(); }
-            @Override public AbsolutePoseService poseService() { return poseService; }
-            @Override public LightGlueEngine.Backend currentBackend() { return visual.backend(); }
-            @Override public boolean isOffline() { return offline; }
-            @Override public List<ExperimentMapAdapter.ReadOnlyMapInfo> discoverExperimentMaps() {
-                return AppGraph.get(MainActivity.this).experimentMaps.discover();
+            @Override public String activeMapId() { return visual.activeMapId(); }
+            @Override public String performanceMode() { return visual.performanceMode(); }
+            @Override public long storageBytes() {
+                return graph.maps.storageStats().totalBytes() + graph.thumbnails.totalBytes();
             }
-            @Override public void onStartNewScan(String mapName) {
+            @Override public void onStartNewScan(String roomName) {
                 ar.clearScanAnchors();
-                visual.begin(null, mapName);
+                visual.begin(null, roomName);
                 navigateToTab(TAB_AR);
-                Toast.makeText(MainActivity.this, "已开始扫描“" + mapName + "”，请缓慢横向移动镜头", Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, "请缓慢移动并环顾“" + roomName + "”", Toast.LENGTH_SHORT).show();
             }
             @Override public void onRescanMap(SpatialMap existing) {
                 ar.clearScanAnchors();
                 visual.begin(existing, existing.name());
                 navigateToTab(TAB_AR);
-                Toast.makeText(MainActivity.this, "正在重扫“" + existing.name() + "”升级至 v" + (existing.coordinateVersion() + 1), Toast.LENGTH_SHORT).show();
-            }
-            @Override public void onResetPoseReference() {
-                poseService.resetReference();
-                Toast.makeText(MainActivity.this, "已重置空间位姿参考", Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, "正在更新“" + existing.name() + "”的空间记忆", Toast.LENGTH_SHORT).show();
             }
             @Override public void onSelectMap(SpatialMap map) {
                 visual.select(map);
-                Toast.makeText(MainActivity.this, "已切换活动地图：" + map.name() + " (v" + map.coordinateVersion() + ")", Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, "已切换至“" + map.name() + "”", Toast.LENGTH_SHORT).show();
+                minePage.render();
             }
-            @Override public void onImportExperimentMap(ExperimentMapAdapter.ReadOnlyMapInfo info) {
-                new Thread(() -> {
-                    try {
-                        SpatialMap imported = AppGraph.get(MainActivity.this).experimentMaps.importReadOnly(info.file(), null);
-                        runOnUiThread(() -> model.saveMap(imported, () -> {
-                            visual.select(imported);
-                            Toast.makeText(MainActivity.this, "已只读导入实验地图：" + imported.name(), Toast.LENGTH_SHORT).show();
-                        }));
-                    } catch (Exception e) {
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "导入失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
-                    }
-                }).start();
+            @Override public void onSelectPerformanceMode(String mode) {
+                visual.setPerformanceMode(mode);
+                Toast.makeText(MainActivity.this, "已切换为" + UiKit.performanceModeLabel(mode), Toast.LENGTH_SHORT).show();
             }
-            @Override public void onHostCloudAnchor(SpatialMap map) {
-                if (offline) {
-                    Toast.makeText(MainActivity.this, "当前离线，无法托管 Cloud Anchor", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                ar.hostCloudAnchor(new ArSessionController.CloudAnchorCallback() {
-                    @Override public void onSuccess(String cloudId) {
-                        SpatialMap updated = new SpatialMap(map.id(), map.name(), map.coordinateVersion(),
-                                map.keyframes(), map.points(), map.quality(), map.assetPath(), cloudId,
-                                map.createdAt(), System.currentTimeMillis());
-                        runOnUiThread(() -> model.saveMap(updated, () ->
-                                Toast.makeText(MainActivity.this, "Cloud Anchor 托管成功", Toast.LENGTH_SHORT).show()));
-                    }
-                    @Override public void onError(String message) {
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show());
-                    }
-                });
-            }
-            @Override public void onResolveCloudAnchor(SpatialMap map) {
-                if (offline) {
-                    Toast.makeText(MainActivity.this, "当前离线，无法解析 Cloud Anchor", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                visual.select(map);
-                navigateToTab(TAB_AR);
-                ar.resolveCloudAnchor(map.cloudAnchorId(), new ArSessionController.CloudAnchorCallback() {
-                    @Override public void onSuccess(String cloudId) {
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "Cloud Anchor 解析成功，位姿已对齐", Toast.LENGTH_SHORT).show());
-                    }
-                    @Override public void onError(String message) {
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show());
-                    }
-                });
-            }
+            @Override public void onCleanCache() { cleanOrphanedStorage(); }
+            @Override public void onExportBackup() { exportBackupToFile(); }
+            @Override public void onImportBackup() { importBackupFromFile(); }
+            @Override public void onRestoreLocation(String locationId) { model.restore(locationId); }
             @Override public void onRequestCameraPermission() {
                 requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
-            }
-            @Override public void onRefreshStorage() {
-                model.refresh();
-                Toast.makeText(MainActivity.this, "本地存储缓存已刷新", Toast.LENGTH_SHORT).show();
-            }
-            @Override public void onRestoreLocation(String locationId) { model.restore(locationId); }
-            @Override public void onSelectBackend(LightGlueEngine.Backend backend) {
-                visual.setBackend(backend);
-                Toast.makeText(MainActivity.this, "推理后端已切换为 " + backend.name(), Toast.LENGTH_SHORT).show();
             }
         });
         minePage.view().setVisibility(View.GONE);
@@ -242,7 +212,7 @@ public final class MainActivity extends AppCompatActivity {
         root.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1.0f));
 
         bottomNav = new BottomNavigationView(this);
-        bottomNav.getMenu().add(0, TAB_LIST, 0, "列表").setIcon(android.R.drawable.ic_menu_sort_by_size);
+        bottomNav.getMenu().add(0, TAB_LIST, 0, "找东西").setIcon(android.R.drawable.ic_menu_search);
         bottomNav.getMenu().add(0, TAB_AR, 1, "AR").setIcon(android.R.drawable.ic_menu_camera);
         bottomNav.getMenu().add(0, TAB_MINE, 2, "我的").setIcon(android.R.drawable.ic_menu_manage);
         bottomNav.setOnItemSelectedListener(item -> {
@@ -256,38 +226,10 @@ public final class MainActivity extends AppCompatActivity {
 
     private void setupCallbacks() {
         ar.setStatusListener((statusText, trackingState) -> runOnUiThread(() ->
-                arPage.updateHud(statusText, trackingState, poseService.latest(), visual.scanning(), visual.status())));
+                arPage.updateHud(statusText, trackingState, poseService.latest(), poseService.signalLevel(),
+                        visual.scanning(), visual.hasActiveMap(), visual.activeMapName(), visual.scanGuidance())));
         ar.setProjectionListener((proj, w, h, depth) -> runOnUiThread(() ->
                 arPage.updateFrame(poseService.latest(), proj, depth)));
-    }
-
-    private void setupNetworkMonitor() {
-        connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        updateOfflineState(checkOffline());
-        if (connectivityManager != null) {
-            networkCallback = new ConnectivityManager.NetworkCallback() {
-                @Override public void onAvailable(@NonNull Network network) { runOnUiThread(() -> updateOfflineState(false)); }
-                @Override public void onLost(@NonNull Network network) { runOnUiThread(() -> updateOfflineState(checkOffline())); }
-            };
-            try {
-                connectivityManager.registerDefaultNetworkCallback(networkCallback);
-            } catch (Exception ignored) {}
-        }
-    }
-
-    private boolean checkOffline() {
-        if (connectivityManager == null) return false;
-        Network active = connectivityManager.getActiveNetwork();
-        if (active == null) return true;
-        NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(active);
-        return caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
-    }
-
-    private void updateOfflineState(boolean isOffline) {
-        this.offline = isOffline;
-        listPage.setOffline(isOffline);
-        arPage.setOffline(isOffline);
-        if (currentTab == TAB_MINE) minePage.render();
     }
 
     private void navigateToTab(int tabId) {
@@ -327,85 +269,203 @@ public final class MainActivity extends AppCompatActivity {
         try {
             ar.resume();
         } catch (Exception e) {
-            Toast.makeText(this, "AR 初始化失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "相机启动失败，请稍后重试", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    private void startNavigateOrRelocate(Location loc) {
+        if (loc == null) return;
+        // 若地点关联了特定房间且当前活动房间不同，自动切换过去
+        if (loc.mapId != null && !loc.mapId.equals(visual.activeMapId())) {
+            AppViewModel.UiState state = model.state().getValue();
+            if (state != null) {
+                for (SpatialMap m : state.data().maps()) {
+                    if (loc.mapId.equals(m.id())) {
+                        visual.select(m);
+                        break;
+                    }
+                }
+            }
+        }
+        if (loc.status != Location.Status.LOCATED || loc.mapFromLocation == null) {
+            Toast.makeText(this, "请将准心对准“" + loc.name + "”完成位置标注", Toast.LENGTH_SHORT).show();
+            arPage.setPendingRelocateLocation(loc);
+            navigateToTab(TAB_AR);
+            return;
+        }
+        arPage.setNavigatingTarget(loc);
+        navigateToTab(TAB_AR);
     }
 
     private void openLocationDetails(Location location, List<Item> items) {
         AppViewModel.UiState state = model.state().getValue();
         List<Location> allLocs = state != null ? state.data().locations() : List.of();
+        List<SpatialMap> allMaps = state != null ? state.data().maps() : List.of();
         List<ItemEvent> allEvents = state != null ? state.data().events() : List.of();
-        CatalogDialogs.showLocationDetails(this, location, items, allLocs, allEvents, new CatalogDialogs.DetailCallbacks() {
-            @Override public void onNavigate(Location loc) {
-                if (loc.status != Location.Status.LOCATED || loc.mapFromLocation == null) {
-                    Toast.makeText(MainActivity.this, "该地点尚未定位，已为您切换至 AR 准心定位模式", Toast.LENGTH_SHORT).show();
-                    arPage.setPendingRelocateLocation(loc);
-                    navigateToTab(TAB_AR);
-                    return;
-                }
-                arPage.setNavigatingTarget(loc);
-                navigateToTab(TAB_AR);
-            }
-            @Override public void onEditLocation(Location loc) {
-                CatalogDialogs.showEditLocation(MainActivity.this, loc, (name, note) -> model.editLocation(loc.id, name, note));
-            }
-            @Override public void onRelocateInAr(Location loc) {
-                arPage.setPendingRelocateLocation(loc);
-                navigateToTab(TAB_AR);
-            }
-            @Override public void onAddItem(String locationId) {
-                CatalogDialogs.showAddItem(MainActivity.this, (name, note) -> model.addItem(locationId, name, note));
-            }
-            @Override public void onToggleItem(Item item) { model.toggleItem(item.id()); }
-            @Override public void onEditItem(Item item) {
-                CatalogDialogs.showEditItem(MainActivity.this, item, (name, note) -> model.updateItem(item.id(), name, note));
-            }
-            @Override public void onMoveItem(Item item, String targetLocationId) {
-                model.moveItem(item.id(), targetLocationId);
-                Toast.makeText(MainActivity.this, "已移动“" + item.name() + "”", Toast.LENGTH_SHORT).show();
-            }
-            @Override public void onDeleteItem(Item item) {
-                model.deleteItem(item.id());
-                Toast.makeText(MainActivity.this, "已删除“" + item.name() + "”", Toast.LENGTH_SHORT).show();
-            }
-        });
+        CatalogDialogs.showLocationDetails(this, location, items, allLocs, allMaps, allEvents, graph.thumbnails,
+                new CatalogDialogs.DetailCallbacks() {
+                    @Override public void onNavigate(Location loc) { startNavigateOrRelocate(loc); }
+                    @Override public void onEditLocation(Location loc) {
+                        CatalogDialogs.showEditLocation(MainActivity.this, loc, (name, note) -> model.editLocation(loc.id, name, note));
+                    }
+                    @Override public void onRelocateInAr(Location loc) {
+                        arPage.setPendingRelocateLocation(loc);
+                        navigateToTab(TAB_AR);
+                    }
+                    @Override public void onAddItem(String locationId) {
+                        CatalogDialogs.showAddItem(MainActivity.this, (name, note) -> model.addItem(locationId, name, note));
+                    }
+                    @Override public void onToggleItem(Item item) { model.toggleItem(item.id()); }
+                    @Override public void onEditItem(Item item) {
+                        CatalogDialogs.showEditItem(MainActivity.this, item, (name, note) -> model.updateItem(item.id(), name, note));
+                    }
+                    @Override public void onMoveItem(Item item, String targetLocationId) {
+                        model.moveItem(item.id(), targetLocationId);
+                        Toast.makeText(MainActivity.this, "已移至新地点", Toast.LENGTH_SHORT).show();
+                    }
+                    @Override public void onDeleteItem(Item item) {
+                        model.deleteItem(item.id());
+                        Toast.makeText(MainActivity.this, "已移除“" + item.name() + "”", Toast.LENGTH_SHORT).show();
+                    }
+                });
     }
 
-    /** 在准心前方估计深度处计算地图坐标位姿，并创建新地点或更新已有地点的空间定位。 */
-    private void createOrRelocateAtCrosshair(Location existingOrNull) {
+    /** 一步随手记录：自动抓拍当前实景封面，空间就绪时同时绑定 3D 坐标，未建图时也能立即留存实景照片。 */
+    private void quickCaptureAtCrosshair() {
+        final AbsolutePoseService.Snapshot snap = poseService.latest();
+        final boolean spaceReady = snap != null && ("TRACKING".equals(snap.status()) || "LOCALIZED".equals(snap.status()));
+        final double[] targetPose;
+        if (spaceReady) {
+            double depth = Math.max(0.3, Math.min(6.0, ar.crosshairDepthM()));
+            Transform camFromTarget = Transform.from(new float[]{0f, 0f, (float) -depth}, new float[]{0f, 0f, 0f, 1f});
+            targetPose = new Transform(snap.mapFromCamera()).times(camFromTarget).m;
+        } else {
+            targetPose = null;
+        }
+
+        // 先抓拍当前实景缩略图，再弹出一步录入框
+        ar.captureThumbnail(jpegBytes -> runOnUiThread(() -> {
+            String coverUri = jpegBytes != null ? graph.thumbnails.save(UUID.randomUUID().toString(), jpegBytes) : null;
+            CatalogDialogs.showQuickCapture(this, spaceReady, (locName, locNote, itemName, itemNote) ->
+                    model.quickCapture(locName, locNote, coverUri, itemName, itemNote,
+                            spaceReady ? snap : null, targetPose, () -> {
+                                String msg = itemName.isBlank()
+                                        ? "已记住“" + locName + "”"
+                                        : "已记住“" + itemName + "”在“" + locName + "”";
+                                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                            }));
+        }));
+    }
+
+    private void relocateExistingAtCrosshair(Location existing) {
         AbsolutePoseService.Snapshot snap = poseService.latest();
         boolean poseReady = snap != null && ("TRACKING".equals(snap.status()) || "LOCALIZED".equals(snap.status()));
         if (!poseReady) {
-            Toast.makeText(this, "请先选择地图并等待视觉/空间位姿对齐后再定位", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "请先环顾房间等待识别就绪，或先建立房间空间记忆", Toast.LENGTH_LONG).show();
             return;
         }
-        // 在相机坐标系正前方 -Z 方向放置准心目标点
         double depth = Math.max(0.3, Math.min(6.0, ar.crosshairDepthM()));
         Transform camFromTarget = Transform.from(new float[]{0f, 0f, (float) -depth}, new float[]{0f, 0f, 0f, 1f});
         Transform mapFromTarget = new Transform(snap.mapFromCamera()).times(camFromTarget);
 
-        if (existingOrNull != null) {
-            model.locate(existingOrNull.id, existingOrNull.name, existingOrNull.metadata, snap, mapFromTarget.m, () -> {
+        ar.captureThumbnail(jpegBytes -> runOnUiThread(() -> {
+            String coverUri = jpegBytes != null ? graph.thumbnails.save(existing.id, jpegBytes) : null;
+            model.locateWithCover(existing.id, existing.name, existing.metadata, coverUri, snap, mapFromTarget.m, () -> {
                 arPage.setPendingRelocateLocation(null);
-                Toast.makeText(this, "已更新“" + existingOrNull.name + "”的空间定位", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "已更新“" + existing.name() + "”的空间位置", Toast.LENGTH_SHORT).show();
             });
-        } else {
-            CatalogDialogs.showCreateLocation(this, "在准心处创建地点", (name, note) ->
-                    model.locate(null, name, note, snap, mapFromTarget.m, () ->
-                            Toast.makeText(this, "已创建并定位“" + name + "”", Toast.LENGTH_SHORT).show()));
-        }
+        }));
     }
 
     private void finishMapScan() {
-        Toast.makeText(this, "正在优化关键帧与空间点云，请稍候…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "正在整理房间空间记忆，请稍候…", Toast.LENGTH_SHORT).show();
         ar.collectScanAnchorPoses(anchorPoses ->
                 visual.finish(anchorPoses, null,
                         savedMap -> runOnUiThread(() -> {
                             ar.clearScanAnchors();
-                            model.saveMap(savedMap, () ->
-                                    Toast.makeText(this, "地图“" + savedMap.name() + "”(v" + savedMap.coordinateVersion() + ") 保存成功", Toast.LENGTH_LONG).show());
+                            model.saveMap(savedMap, () -> {
+                                pruneUnusedAssetsAsync();
+                                Toast.makeText(this, "“" + savedMap.name() + "”空间记忆已建立，现在可以标注收纳位置了", Toast.LENGTH_LONG).show();
+                            });
                         }),
                         err -> runOnUiThread(() -> Toast.makeText(this, err, Toast.LENGTH_LONG).show())));
+    }
+
+    private void cleanOrphanedStorage() {
+        AppViewModel.UiState state = model.state().getValue();
+        if (state == null) return;
+        new Thread(() -> {
+            Set<String> activeMapAssets = new HashSet<>();
+            for (SpatialMap m : state.data().maps()) {
+                if (m.assetPath() != null) activeMapAssets.add(m.assetPath());
+            }
+            Set<String> activeThumbs = new HashSet<>();
+            for (Location l : state.data().locations()) {
+                if (l.coverImageUri != null) activeThumbs.add(l.coverImageUri);
+            }
+            int removedMaps = graph.maps.pruneOrphanedAssets(activeMapAssets);
+            int removedThumbs = graph.thumbnails.pruneOrphaned(activeThumbs);
+            runOnUiThread(() -> {
+                Toast.makeText(this,
+                        (removedMaps + removedThumbs) > 0
+                                ? "已清理 " + (removedMaps + removedThumbs) + " 个冗余文件"
+                                : "存储空间很整洁，暂无可清理冗余",
+                        Toast.LENGTH_SHORT).show();
+                minePage.render();
+            });
+        }).start();
+    }
+
+    private void pruneUnusedAssetsAsync() {
+        AppViewModel.UiState state = model.state().getValue();
+        if (state == null) return;
+        new Thread(() -> {
+            Set<String> activeMapAssets = new HashSet<>();
+            for (SpatialMap m : state.data().maps()) {
+                if (m.assetPath() != null) activeMapAssets.add(m.assetPath());
+            }
+            graph.maps.pruneOrphanedAssets(activeMapAssets);
+        }).start();
+    }
+
+    private File backupFile() {
+        File dir = getExternalFilesDir(null);
+        if (dir == null) dir = getFilesDir();
+        return new File(dir, "arfind-backup.json");
+    }
+
+    private void exportBackupToFile() {
+        AppViewModel.UiState state = model.state().getValue();
+        if (state == null) return;
+        new Thread(() -> {
+            try {
+                String json = CatalogBackup.exportJson(state.data());
+                File out = backupFile();
+                Files.writeString(out.toPath(), json, StandardCharsets.UTF_8);
+                runOnUiThread(() -> Toast.makeText(this, "备份已导出至：" + out.getName(), Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "导出失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
+    }
+
+    private void importBackupFromFile() {
+        new Thread(() -> {
+            try {
+                File in = backupFile();
+                if (!in.isFile()) {
+                    runOnUiThread(() -> Toast.makeText(this, "未找到本地备份文件（arfind-backup.json）", Toast.LENGTH_LONG).show());
+                    return;
+                }
+                String raw = Files.readString(in.toPath(), StandardCharsets.UTF_8);
+                CatalogBackup.BackupData parsed = CatalogBackup.parseJson(raw);
+                runOnUiThread(() -> model.importBackup(parsed, () ->
+                        Toast.makeText(this, "已恢复 " + parsed.locations().size() + " 个地点与 "
+                                + parsed.items().size() + " 件物品", Toast.LENGTH_LONG).show()));
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "恢复失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
     }
 
     @Override
@@ -436,9 +496,6 @@ public final class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (connectivityManager != null && networkCallback != null) {
-            try { connectivityManager.unregisterNetworkCallback(networkCallback); } catch (Exception ignored) {}
-        }
         if (ar != null) ar.destroy();
         if (poseService != null) poseService.stop();
         if (visual != null) visual.close();

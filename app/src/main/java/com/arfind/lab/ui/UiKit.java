@@ -1,15 +1,18 @@
 package com.arfind.lab.ui;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.view.Gravity;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import com.arfind.lab.data.AppPreferences;
 import com.arfind.lab.domain.Location;
 import java.util.Locale;
 
-/** UI 公共样式、尺寸换算与状态展示辅助工具。 */
+/** 消费级 UI 公共样式、尺寸换算与自然语言状态文案工具。 */
 public final class UiKit {
     private UiKit() {}
 
@@ -35,58 +38,74 @@ public final class UiKit {
         return r;
     }
 
-    public static TextView offlineBanner(Context context) {
-        TextView banner = text(context, "当前处于离线状态：本地收纳与视觉定位可正常使用，Cloud Anchor 暂不可用", 12);
-        banner.setTextColor(Color.rgb(145, 75, 10));
-        banner.setBackgroundColor(Color.rgb(255, 243, 224));
-        banner.setPadding(dp(context, 12), dp(context, 8), dp(context, 12), dp(context, 8));
-        banner.setTypeface(Typeface.DEFAULT_BOLD);
-        return banner;
+    public static ImageView thumbnailView(Context context, Bitmap bitmap, int widthDp, int heightDp) {
+        ImageView iv = new ImageView(context);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setBackgroundColor(Color.rgb(236, 239, 243));
+        iv.setImageBitmap(bitmap);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(context, widthDp), dp(context, heightDp));
+        iv.setLayoutParams(lp);
+        return iv;
     }
 
     public static String statusLabel(Location l) {
         return switch (l.status) {
-            case DRAFT -> "草稿 · 未定位";
-            case LOCATED -> "已定位 " + Math.round(l.poseConfidence * 100) + "%";
-            case NEEDS_RELOCALIZATION -> "需更新定位";
+            case DRAFT -> "待标注位置";
+            case LOCATED -> "已定位";
+            case NEEDS_RELOCALIZATION -> "需重新校准";
             case ARCHIVED -> "已归档";
         };
     }
 
     public static int statusColor(Location l) {
         return switch (l.status) {
-            case DRAFT -> Color.rgb(110, 115, 120);
-            case LOCATED -> Color.rgb(20, 140, 50);
-            case NEEDS_RELOCALIZATION -> Color.rgb(210, 130, 20);
+            case DRAFT -> Color.rgb(105, 112, 120);
+            case LOCATED -> Color.rgb(22, 138, 62);
+            case NEEDS_RELOCALIZATION -> Color.rgb(205, 122, 18);
             case ARCHIVED -> Color.rgb(150, 150, 150);
         };
     }
 
     public static int statusBgColor(Location l) {
         return switch (l.status) {
-            case DRAFT -> Color.rgb(240, 242, 244);
-            case LOCATED -> Color.rgb(235, 248, 238);
-            case NEEDS_RELOCALIZATION -> Color.rgb(255, 245, 230);
+            case DRAFT -> Color.rgb(240, 242, 245);
+            case LOCATED -> Color.rgb(232, 247, 237);
+            case NEEDS_RELOCALIZATION -> Color.rgb(255, 244, 228);
             case ARCHIVED -> Color.rgb(245, 245, 245);
         };
     }
 
     public static String formatDistance(double meters) {
         if (!Double.isFinite(meters) || meters < 0) return "--";
-        if (meters < 1.0) {
-            return Math.round(meters * 100) + " cm";
+        if (meters < 0.65) {
+            return "就在眼前";
         }
-        return String.format(Locale.getDefault(), "%.2f m", meters);
+        if (meters < 1.0) {
+            return Math.round(meters * 100) + " 厘米";
+        }
+        return String.format(Locale.getDefault(), "%.1f 米", meters);
+    }
+
+    public static String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.getDefault(), "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.getDefault(), "%.2f MB", bytes / (1024.0 * 1024.0));
+    }
+
+    public static String performanceModeLabel(String mode) {
+        if (AppPreferences.MODE_POWER_SAVER.equals(mode)) return "省电模式";
+        if (AppPreferences.MODE_HIGH_PERFORMANCE.equals(mode)) return "高性能模式";
+        return "智能自动（推荐）";
     }
 
     public static String eventTypeLabel(String type) {
         return switch (type) {
-            case "ADDED" -> "添加";
+            case "ADDED" -> "放入";
             case "EDITED" -> "编辑";
-            case "MOVED" -> "移动";
+            case "MOVED" -> "移至他处";
             case "TAKEN" -> "取出";
-            case "RETURNED" -> "归还";
-            case "DELETED" -> "删除";
+            case "RETURNED" -> "放回";
+            case "DELETED" -> "移除";
             default -> type;
         };
     }

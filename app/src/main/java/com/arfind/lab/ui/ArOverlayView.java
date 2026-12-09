@@ -9,12 +9,22 @@ import com.arfind.lab.spatial.Transform;
 import java.util.*;
 
 /**
- * AR 叠加层视图：实时将已定位地点投影至屏幕坐标，渲染地点实体标记、中央准心命中反馈与导航方向箭头。
+ * 消费级 AR 叠加层：
+ * - 屏幕坐标 EMA 防抖平滑，消除手抖造成的标签跳动；
+ * - 零帧内 RectF 分配，保持 60fps 渲染流畅；
+ * - 精密寻物到达反馈（< 0.65m 高亮提示“就在眼前”），焦点仅在目标变化时回调，杜绝 BottomSheet 重建风暴。
  */
 public final class ArOverlayView extends View {
     public interface CrosshairFocusListener {
         void onCrosshairFocusChanged(Location focused, double distanceMeters);
     }
+
+    public interface NavigationProximityListener {
+        void onProximityUpdate(Location target, double distanceMeters, double yawDegrees, boolean arrived);
+    }
+
+    private static final float POS_EMA_ALPHA = 0.35f;
+    private static final double ARRIVAL_DISTANCE_M = 0.65;
 
     private final Paint crosshairPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -25,6 +35,8 @@ public final class ArOverlayView extends View {
     private final Paint arrowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint navRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path arrowPath = new Path();
+    private final RectF tempRect = new RectF();
+    private final Map<String, float[]> smoothedScreenPos = new HashMap<>();
 
     private List<Location> locations = List.of();
     private AbsolutePoseService.Snapshot snapshot;
@@ -33,6 +45,7 @@ public final class ArOverlayView extends View {
     private Location crosshairFocused;
     private double crosshairFocusedDist = Double.NaN;
     private CrosshairFocusListener focusListener;
+    private NavigationProximityListener proximityListener;
 
     public ArOverlayView(Context context) {
         super(context);
@@ -44,7 +57,7 @@ public final class ArOverlayView extends View {
         ringPaint.setStrokeWidth(UiKit.dp(context, 1.5f));
         ringPaint.setStyle(Paint.Style.STROKE);
 
-        pillBgPaint.setColor(Color.argb(205, 22, 26, 32));
+        pillBgPaint.setColor(Color.argb(215, 20, 24, 30));
         pillBgPaint.setStyle(Paint.Style.FILL);
 
         pillStrokePaint.setColor(Color.argb(190, 96, 180, 255));
@@ -55,7 +68,7 @@ public final class ArOverlayView extends View {
         textPaint.setTextSize(UiKit.dp(context, 13));
         textPaint.setTypeface(Typeface.DEFAULT_BOLD);
 
-        subTextPaint.setColor(Color.rgb(185, 215, 255));
+        subTextPaint.setColor(Color.rgb(185, 218, 255));
         subTextPaint.setTextSize(UiKit.dp(context, 11));
 
         arrowPaint.setColor(Color.rgb(66, 165, 245));
@@ -68,6 +81,10 @@ public final class ArOverlayView extends View {
 
     public void setFocusListener(CrosshairFocusListener listener) {
         this.focusListener = listener;
+    }
+
+    public void setProximityListener(NavigationProximityListener listener) {
+        this.proximityListener = listener;
     }
 
     public void setLocations(List<Location> locations) {
@@ -101,12 +118,12 @@ public final class ArOverlayView extends View {
 
         Location newFocused = null;
         double newFocusedDist = Double.NaN;
-        float bestScreenDist = UiKit.dp(getContext(), 60);
+        float bestScreenDist = UiKit.dp(getContext(), 64);
 
         if (snapshot != null && snapshot.mapFromCamera() != null && projectionMatrix != null) {
             Transform cam = new Transform(snapshot.mapFromCamera());
 
-            // 1. 投影并绘制所有已定位地点实体标签
+            // 1. 投影并绘制所有已定位地点实体标签（带屏幕坐标平滑防抖）
             for (Location loc : locations) {
                 if (loc.status != Location.Status.LOCATED || loc.mapFromLocation == null) continue;
                 if (snapshot.mapId() != null && loc.mapId != null && !snapshot.mapId().equals(loc.mapId)) continue;
@@ -114,9 +131,21 @@ public final class ArOverlayView extends View {
                 double[] point = new double[]{loc.mapFromLocation[12], loc.mapFromLocation[13], loc.mapFromLocation[14]};
                 double dist = cam.distance(new Transform(loc.mapFromLocation));
                 float[] screen = Transform.projectToScreen(cam, point, projectionMatrix, w, h);
-                if (screen == null) continue;
+                if (screen == null) {
+                    smoothedScreenPos.remove(loc.id);
+                    continue;
+                }
 
-                float sx = screen[0], sy = screen[1];
+                float[] smooth = smoothedScreenPos.get(loc.id);
+                if (smooth == null || Math.hypot(screen[0] - smooth[0], screen[1] - smooth[1]) > 180f) {
+                    smooth = new float[]{screen[0], screen[1]};
+                    smoothedScreenPos.put(loc.id, smooth);
+                } else {
+                    smooth[0] += (screen[0] - smooth[0]) * POS_EMA_ALPHA;
+                    smooth[1] += (screen[1] - smooth[1]) * POS_EMA_ALPHA;
+                }
+
+                float sx = smooth[0], sy = smooth[1];
                 if (sx < -80 || sx > w + 80 || sy < -80 || sy > h + 80) continue;
 
                 float distToCrosshair = (float) Math.hypot(sx - cx, sy - cy);
@@ -131,7 +160,7 @@ public final class ArOverlayView extends View {
                 drawLocationMarker(canvas, sx, sy, loc.name, UiKit.formatDistance(dist), isNav, isFocused);
             }
 
-            // 2. 绘制导航方向指引（视野内靶标环 + 视野外边缘旋转方向箭头）
+            // 2. 精密寻物引导（视野内目标环 + 视野外方向指针 + 近距到达反馈）
             if (navigatingTarget != null && navigatingTarget.mapFromLocation != null) {
                 double[] targetPt = new double[]{
                         navigatingTarget.mapFromLocation[12],
@@ -139,39 +168,48 @@ public final class ArOverlayView extends View {
                         navigatingTarget.mapFromLocation[14]
                 };
                 double dist = cam.distance(new Transform(navigatingTarget.mapFromLocation));
+                double[] bearing = Transform.cameraBearingRadians(cam, targetPt);
+                boolean arrived = dist < ARRIVAL_DISTANCE_M;
+                if (proximityListener != null) {
+                    proximityListener.onProximityUpdate(navigatingTarget, dist, Math.toDegrees(bearing[0]), arrived);
+                }
+
                 float[] screen = Transform.projectToScreen(cam, targetPt, projectionMatrix, w, h);
                 boolean inView = screen != null
                         && screen[0] >= UiKit.dp(getContext(), 32) && screen[0] <= w - UiKit.dp(getContext(), 32)
-                        && screen[1] >= UiKit.dp(getContext(), 90) && screen[1] <= h - UiKit.dp(getContext(), 160);
+                        && screen[1] >= UiKit.dp(getContext(), 90) && screen[1] <= h - UiKit.dp(getContext(), 170);
 
                 if (inView) {
-                    canvas.drawCircle(screen[0], screen[1], UiKit.dp(getContext(), 22), navRingPaint);
+                    float[] s = smoothedScreenPos.get(navigatingTarget.id);
+                    float tx = s != null ? s[0] : screen[0];
+                    float ty = s != null ? s[1] : screen[1];
+                    navRingPaint.setColor(arrived ? Color.rgb(52, 211, 153) : Color.rgb(76, 217, 100));
+                    canvas.drawCircle(tx, ty, UiKit.dp(getContext(), arrived ? 28 : 22), navRingPaint);
                 } else {
-                    double[] bearing = Transform.cameraBearingRadians(cam, targetPt);
-                    drawNavigationArrow(canvas, w, h, bearing[0], bearing[1], navigatingTarget.name, dist);
+                    drawNavigationArrow(canvas, w, h, bearing[0]);
                 }
             }
         }
 
-        // 3. 绘制屏幕中央准心（命中地点时高亮为绿色圆环）
-        int arm = UiKit.dp(getContext(), 12);
+        // 3. 绘制屏幕中央准心（命中地点时高亮为绿色）
+        int arm = UiKit.dp(getContext(), 11);
         int gap = UiKit.dp(getContext(), 4);
         crosshairPaint.setColor(newFocused != null ? Color.rgb(76, 217, 100) : Color.WHITE);
         ringPaint.setColor(newFocused != null ? Color.rgb(76, 217, 100) : Color.argb(170, 255, 255, 255));
-        canvas.drawCircle(cx, cy, UiKit.dp(getContext(), newFocused != null ? 18 : 14), ringPaint);
+        canvas.drawCircle(cx, cy, UiKit.dp(getContext(), newFocused != null ? 18 : 13), ringPaint);
         canvas.drawLine(cx - arm, cy, cx - gap, cy, crosshairPaint);
         canvas.drawLine(cx + gap, cy, cx + arm, cy, crosshairPaint);
         canvas.drawLine(cx, cy - arm, cx, cy - gap, crosshairPaint);
         canvas.drawLine(cx, cy + gap, cx, cy + arm, crosshairPaint);
 
-        // 4. 回调通知准心聚焦状态变化
-        boolean changed = (crosshairFocused == null) != (newFocused == null)
-                || (crosshairFocused != null && !crosshairFocused.id.equals(newFocused.id))
-                || (Double.isFinite(newFocusedDist) && (!Double.isFinite(crosshairFocusedDist)
-                || Math.abs(newFocusedDist - crosshairFocusedDist) > 0.05));
+        // 4. 仅在聚焦地点 ID 变化或距离变化显著（> 0.15m）时通知，杜绝高频重建 BottomSheet
+        boolean idChanged = (crosshairFocused == null) != (newFocused == null)
+                || (crosshairFocused != null && !crosshairFocused.id.equals(newFocused.id));
+        boolean distChangedSignificantly = newFocused != null && Double.isFinite(newFocusedDist)
+                && (!Double.isFinite(crosshairFocusedDist) || Math.abs(newFocusedDist - crosshairFocusedDist) > 0.15);
         crosshairFocused = newFocused;
         crosshairFocusedDist = newFocusedDist;
-        if (changed && focusListener != null) {
+        if ((idChanged || distChangedSignificantly) && focusListener != null) {
             focusListener.onCrosshairFocusChanged(newFocused, newFocusedDist);
         }
     }
@@ -187,34 +225,33 @@ public final class ArOverlayView extends View {
 
         float left = sx - boxW / 2f;
         float top = sy - boxH - UiKit.dp(getContext(), 12);
-        RectF rect = new RectF(left, top, left + boxW, top + boxH);
+        tempRect.set(left, top, left + boxW, top + boxH);
 
-        pillBgPaint.setColor(isNav ? Color.argb(230, 18, 86, 48) : Color.argb(205, 22, 26, 32));
+        pillBgPaint.setColor(isNav ? Color.argb(232, 16, 86, 48) : Color.argb(215, 20, 24, 30));
         pillStrokePaint.setColor(isNav ? Color.rgb(76, 217, 100)
                 : (isFocused ? Color.rgb(100, 220, 140) : Color.argb(180, 120, 190, 255)));
 
-        canvas.drawRoundRect(rect, UiKit.dp(getContext(), 10), UiKit.dp(getContext(), 10), pillBgPaint);
-        canvas.drawRoundRect(rect, UiKit.dp(getContext(), 10), UiKit.dp(getContext(), 10), pillStrokePaint);
+        float r = UiKit.dp(getContext(), 10);
+        canvas.drawRoundRect(tempRect, r, r, pillBgPaint);
+        canvas.drawRoundRect(tempRect, r, r, pillStrokePaint);
         canvas.drawText(name, left + padH, top + padV + UiKit.dp(getContext(), 12), textPaint);
         canvas.drawText(distText, left + padH, top + boxH - padV, subTextPaint);
 
-        // 锚点圆点
-        canvas.drawCircle(sx, sy, UiKit.dp(getContext(), 5), arrowPaint);
+        arrowPaint.setColor(isNav ? Color.rgb(76, 217, 100) : Color.rgb(96, 180, 255));
+        canvas.drawCircle(sx, sy, UiKit.dp(getContext(), 4.5f), arrowPaint);
     }
 
-    private void drawNavigationArrow(Canvas canvas, int w, int h, double yawRad, double pitchRad,
-                                     String targetName, double distMeters) {
+    private void drawNavigationArrow(Canvas canvas, int w, int h, double yawRad) {
         float cx = w / 2f;
         float cy = h / 2f;
-        float radius = Math.min(w, h) * 0.32f;
+        float radius = Math.min(w, h) * 0.30f;
 
-        // 水平方向映射到屏幕平面角度（yaw=0 正上方，yaw>0 向右，yaw<0 向左）
         float angleRad = (float) yawRad;
         float ax = cx + (float) Math.sin(angleRad) * radius;
         float ay = cy - (float) Math.cos(angleRad) * radius;
-        ay = Math.max(UiKit.dp(getContext(), 120), Math.min(h - UiKit.dp(getContext(), 180), ay));
+        ay = Math.max(UiKit.dp(getContext(), 135), Math.min(h - UiKit.dp(getContext(), 185), ay));
 
-        float size = UiKit.dp(getContext(), 18);
+        float size = UiKit.dp(getContext(), 19);
         canvas.save();
         canvas.translate(ax, ay);
         canvas.rotate((float) Math.toDegrees(angleRad));
@@ -227,23 +264,5 @@ public final class ArOverlayView extends View {
         arrowPaint.setColor(Color.rgb(76, 217, 100));
         canvas.drawPath(arrowPath, arrowPaint);
         canvas.restore();
-
-        String turnCue;
-        double deg = Math.toDegrees(yawRad);
-        if (Math.abs(deg) > 135) turnCue = "请转身";
-        else if (deg > 20) turnCue = "向右转 " + Math.round(deg) + "°";
-        else if (deg < -20) turnCue = "向左转 " + Math.round(-deg) + "°";
-        else turnCue = "沿正前方前进";
-
-        String label = "导航至 " + targetName + " · " + UiKit.formatDistance(distMeters) + " · " + turnCue;
-        float tw = textPaint.measureText(label);
-        int pad = UiKit.dp(getContext(), 12);
-        float top = UiKit.dp(getContext(), 108);
-        RectF bg = new RectF(cx - tw / 2f - pad, top, cx + tw / 2f + pad, top + UiKit.dp(getContext(), 34));
-        pillBgPaint.setColor(Color.argb(225, 16, 70, 42));
-        pillStrokePaint.setColor(Color.rgb(76, 217, 100));
-        canvas.drawRoundRect(bg, UiKit.dp(getContext(), 17), UiKit.dp(getContext(), 17), pillBgPaint);
-        canvas.drawRoundRect(bg, UiKit.dp(getContext(), 17), UiKit.dp(getContext(), 17), pillStrokePaint);
-        canvas.drawText(label, cx - tw / 2f, top + UiKit.dp(getContext(), 22), textPaint);
     }
 }

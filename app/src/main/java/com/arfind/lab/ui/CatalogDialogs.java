@@ -1,12 +1,15 @@
 package com.arfind.lab.ui;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.widget.*;
+import com.arfind.lab.data.ThumbnailStore;
 import com.arfind.lab.domain.Item;
 import com.arfind.lab.domain.ItemEvent;
 import com.arfind.lab.domain.Location;
+import com.arfind.lab.domain.SpatialMap;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.textfield.TextInputEditText;
@@ -16,8 +19,12 @@ import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
-/** 地点与物品相关的创建、编辑、详情、移动及事件历史弹窗集合。 */
+/** 地点与物品相关的消费级交互弹窗：支持一步放物、家居快捷预设、实景照片预览与变动记录。 */
 public final class CatalogDialogs {
+    public interface QuickCaptureCallback {
+        void onConfirm(String locationName, String locationNote, String itemName, String itemNote);
+    }
+
     public interface DetailCallbacks {
         void onNavigate(Location location);
         void onEditLocation(Location location);
@@ -29,12 +36,100 @@ public final class CatalogDialogs {
         void onDeleteItem(Item item);
     }
 
+    private static final String[] HOME_PRESETS = {
+            "书桌抽屉", "玄关柜", "茶几", "床头柜", "衣柜", "工具箱", "客厅电视柜"
+    };
+
     private CatalogDialogs() {}
+
+    /**
+     * 一步随手记录（One-Shot Capture）：在单个弹窗中同时记住收纳地点与放入的物品，
+     * 提供高频家居快捷标签，减少手机打字摩擦。
+     */
+    public static void showQuickCapture(Context context, boolean spaceReady, QuickCaptureCallback callback) {
+        ScrollView scroll = new ScrollView(context);
+        LinearLayout layout = formContainer(context);
+
+        TextView tip = UiKit.text(context,
+                spaceReady
+                        ? "将同时保存实景画面与空间位置，下次可直接用 AR 导航找到。"
+                        : "将保存当前实景画面记住这里；建立房间空间后可随时补充 AR 导航。",
+                12);
+        tip.setTextColor(Color.rgb(85, 95, 108));
+        layout.addView(tip);
+
+        TextInputEditText itemInput = addField(context, layout, "放入的物品（可选，如：护照、备用钥匙）", "");
+        TextInputEditText locInput = addField(context, layout, "收纳地点名称（必填，如：书桌右侧抽屉）", "");
+
+        // 常用家居快捷预设
+        HorizontalScrollView presetScroll = new HorizontalScrollView(context);
+        presetScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout presetRow = new LinearLayout(context);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        presetRow.setPadding(0, UiKit.dp(context, 4), 0, UiKit.dp(context, 6));
+        for (String preset : HOME_PRESETS) {
+            MaterialButton chip = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
+            chip.setText(preset);
+            chip.setTextSize(11);
+            chip.setBackgroundColor(Color.rgb(236, 242, 252));
+            chip.setTextColor(Color.rgb(28, 92, 210));
+            chip.setOnClickListener(v -> {
+                locInput.setText(preset);
+                locInput.setSelection(preset.length());
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, UiKit.dp(context, 32));
+            lp.setMargins(0, 0, UiKit.dp(context, 6), 0);
+            presetRow.addView(chip, lp);
+        }
+        presetScroll.addView(presetRow);
+        layout.addView(presetScroll);
+
+        TextInputEditText noteInput = addField(context, layout, "补充备注（可选，如：第二层黑色收纳盒内）", "");
+        scroll.addView(layout);
+
+        new MaterialAlertDialogBuilder(context)
+                .setTitle("记住这里")
+                .setView(scroll)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", (d, w) -> {
+                    String locName = textOf(locInput);
+                    String itemName = textOf(itemInput);
+                    String note = textOf(noteInput);
+                    if (locName.isBlank()) {
+                        locName = itemName.isBlank() ? "收纳地点" : (itemName + "存放处");
+                    }
+                    callback.onConfirm(locName, note, itemName, "");
+                })
+                .show();
+    }
 
     public static void showCreateLocation(Context context, String title, BiConsumer<String, String> onConfirm) {
         LinearLayout layout = formContainer(context);
-        TextInputEditText nameInput = addField(context, layout, "地点名称 (必填)", "");
-        TextInputEditText noteInput = addField(context, layout, "备注说明 (可选)", "");
+        TextInputEditText nameInput = addField(context, layout, "地点名称（如：书桌抽屉）", "");
+
+        HorizontalScrollView presetScroll = new HorizontalScrollView(context);
+        presetScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout presetRow = new LinearLayout(context);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        presetRow.setPadding(0, UiKit.dp(context, 4), 0, UiKit.dp(context, 6));
+        for (String preset : HOME_PRESETS) {
+            MaterialButton chip = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
+            chip.setText(preset);
+            chip.setTextSize(11);
+            chip.setBackgroundColor(Color.rgb(236, 242, 252));
+            chip.setTextColor(Color.rgb(28, 92, 210));
+            chip.setOnClickListener(v -> {
+                nameInput.setText(preset);
+                nameInput.setSelection(preset.length());
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, UiKit.dp(context, 32));
+            lp.setMargins(0, 0, UiKit.dp(context, 6), 0);
+            presetRow.addView(chip, lp);
+        }
+        presetScroll.addView(presetRow);
+        layout.addView(presetScroll);
+
+        TextInputEditText noteInput = addField(context, layout, "备注说明（可选）", "");
         new MaterialAlertDialogBuilder(context)
                 .setTitle(title)
                 .setView(layout)
@@ -64,10 +159,10 @@ public final class CatalogDialogs {
 
     public static void showAddItem(Context context, BiConsumer<String, String> onSave) {
         LinearLayout layout = formContainer(context);
-        TextInputEditText nameInput = addField(context, layout, "物品名称 (必填)", "");
-        TextInputEditText noteInput = addField(context, layout, "物品备注 (可选)", "");
+        TextInputEditText nameInput = addField(context, layout, "物品名称（必填）", "");
+        TextInputEditText noteInput = addField(context, layout, "物品备注（可选）", "");
         new MaterialAlertDialogBuilder(context)
-                .setTitle("添加物品")
+                .setTitle("放入物品")
                 .setView(layout)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("保存", (d, w) -> {
@@ -75,7 +170,7 @@ public final class CatalogDialogs {
                     if (!name.isBlank()) {
                         onSave.accept(name, textOf(noteInput));
                     } else {
-                        Toast.makeText(context, "物品名称不能为空", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(context, "请输入物品名称", Toast.LENGTH_SHORT).show();
                     }
                 })
                 .show();
@@ -105,7 +200,7 @@ public final class CatalogDialogs {
             }
         }
         if (candidates.isEmpty()) {
-            Toast.makeText(context, "暂无其他可移动的目标地点", Toast.LENGTH_SHORT).show();
+            Toast.makeText(context, "暂无其他收纳地点可移入", Toast.LENGTH_SHORT).show();
             return;
         }
         String[] labels = new String[candidates.size()];
@@ -113,41 +208,54 @@ public final class CatalogDialogs {
             labels[i] = candidates.get(i).name + "（" + UiKit.statusLabel(candidates.get(i)) + "）";
         }
         new MaterialAlertDialogBuilder(context)
-                .setTitle("将“" + item.name() + "”移动至")
+                .setTitle("将“" + item.name() + "”移至")
                 .setItems(labels, (d, which) -> onTargetSelected.accept(candidates.get(which).id))
                 .setNegativeButton("取消", null)
                 .show();
     }
 
     public static void showLocationDetails(Context context, Location location, List<Item> items,
-                                           List<Location> allLocations, List<ItemEvent> allEvents,
+                                           List<Location> allLocations, List<SpatialMap> allMaps,
+                                           List<ItemEvent> allEvents, ThumbnailStore thumbnails,
                                            DetailCallbacks callbacks) {
         ScrollView scroll = new ScrollView(context);
         LinearLayout body = new LinearLayout(context);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(UiKit.dp(context, 20), UiKit.dp(context, 12), UiKit.dp(context, 20), UiKit.dp(context, 12));
 
-        String meta = "状态：" + UiKit.statusLabel(location)
-                + "\n坐标来源：" + (location.poseSource == null ? "未定位" : location.poseSource)
-                + "\n坐标版本：" + (location.coordinateVersion > 0 ? "v" + location.coordinateVersion : "未绑定地图")
-                + "\n位置质量：" + Math.round(location.poseConfidence * 100) + "%";
-        if (location.metadata != null && !location.metadata.isBlank()) {
-            meta += "\n备注：" + location.metadata;
+        // 实景参考照片（若有）
+        Bitmap cover = thumbnails != null ? thumbnails.load(location.coverImageUri) : null;
+        if (cover != null) {
+            ImageView img = new ImageView(context);
+            img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            img.setImageBitmap(cover);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(-1, UiKit.dp(context, 150));
+            ilp.setMargins(0, 0, 0, UiKit.dp(context, 10));
+            body.addView(img, ilp);
         }
-        TextView metaText = UiKit.text(context, meta, 13);
-        metaText.setTextColor(Color.rgb(70, 75, 80));
+
+        String roomName = resolveRoomName(location.mapId, allMaps);
+        StringBuilder meta = new StringBuilder();
+        meta.append("定位状态：").append(UiKit.statusLabel(location));
+        if (roomName != null) {
+            meta.append("\n所在房间：").append(roomName);
+        }
+        if (location.metadata != null && !location.metadata.isBlank()) {
+            meta.append("\n备注：").append(location.metadata);
+        }
+        TextView metaText = UiKit.text(context, meta.toString(), 13);
+        metaText.setTextColor(Color.rgb(70, 75, 82));
         body.addView(metaText);
 
-        // 快捷操作行：添加物品 + AR 重定位
         LinearLayout quickRow = UiKit.row(context);
         MaterialButton addBtn = new MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
-        addBtn.setText("添加物品");
+        addBtn.setText("放入物品");
         addBtn.setTextSize(12);
         addBtn.setOnClickListener(v -> callbacks.onAddItem(location.id));
         quickRow.addView(addBtn, new LinearLayout.LayoutParams(0, UiKit.dp(context, 38), 1f));
 
         MaterialButton relocBtn = new MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
-        relocBtn.setText(location.status == Location.Status.LOCATED ? "更新 AR 定位" : "去 AR 定位");
+        relocBtn.setText(location.status == Location.Status.LOCATED ? "更新位置" : "去标注位置");
         relocBtn.setTextSize(12);
         relocBtn.setOnClickListener(v -> callbacks.onRelocateInAr(location));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, UiKit.dp(context, 38), 1f);
@@ -155,22 +263,21 @@ public final class CatalogDialogs {
         quickRow.addView(relocBtn, rlp);
         body.addView(quickRow);
 
-        // 物品列表（支持取用/归还、编辑、移动、删除）
-        TextView itemsHeader = UiKit.text(context, "收纳物品 (" + items.size() + ")", 15);
+        TextView itemsHeader = UiKit.text(context, "存放物品 (" + items.size() + ")", 15);
         itemsHeader.setTypeface(Typeface.DEFAULT_BOLD);
         itemsHeader.setPadding(0, UiKit.dp(context, 10), 0, UiKit.dp(context, 4));
         body.addView(itemsHeader);
 
         if (items.isEmpty()) {
-            TextView empty = UiKit.text(context, "暂无物品，可点击上方“添加物品”。", 13);
+            TextView empty = UiKit.text(context, "暂无物品，可点击上方“放入物品”。", 13);
             empty.setTextColor(Color.GRAY);
             body.addView(empty);
         } else {
             for (Item it : items) {
                 LinearLayout itemRow = UiKit.row(context);
                 boolean taken = "TAKEN".equals(it.status());
-                TextView name = UiKit.text(context, (taken ? "[已取用] " : "[在库] ") + it.name(), 14);
-                name.setTextColor(taken ? Color.rgb(190, 80, 20) : Color.rgb(28, 31, 34));
+                TextView name = UiKit.text(context, (taken ? "已取出 · " : "") + it.name(), 14);
+                name.setTextColor(taken ? Color.rgb(195, 82, 22) : Color.rgb(28, 31, 34));
                 itemRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
 
                 MaterialButton manageBtn = new MaterialButton(context, null, android.R.attr.borderlessButtonStyle);
@@ -182,7 +289,6 @@ public final class CatalogDialogs {
             }
         }
 
-        // 物品事件历史（ItemEvent）
         Set<String> itemIds = new HashSet<>();
         for (Item it : items) itemIds.add(it.id());
         List<ItemEvent> relatedEvents = new ArrayList<>();
@@ -191,19 +297,15 @@ public final class CatalogDialogs {
                     || location.id.equals(ev.fromLocationId())
                     || location.id.equals(ev.toLocationId())) {
                 relatedEvents.add(ev);
-                if (relatedEvents.size() >= 8) break;
+                if (relatedEvents.size() >= 6) break;
             }
         }
-        TextView eventHeader = UiKit.text(context, "最近变动记录 (" + relatedEvents.size() + ")", 14);
-        eventHeader.setTypeface(Typeface.DEFAULT_BOLD);
-        eventHeader.setPadding(0, UiKit.dp(context, 12), 0, UiKit.dp(context, 4));
-        body.addView(eventHeader);
+        if (!relatedEvents.isEmpty()) {
+            TextView eventHeader = UiKit.text(context, "最近记录", 14);
+            eventHeader.setTypeface(Typeface.DEFAULT_BOLD);
+            eventHeader.setPadding(0, UiKit.dp(context, 12), 0, UiKit.dp(context, 4));
+            body.addView(eventHeader);
 
-        if (relatedEvents.isEmpty()) {
-            TextView none = UiKit.text(context, "暂无取用、移动或编辑记录。", 12);
-            none.setTextColor(Color.GRAY);
-            body.addView(none);
-        } else {
             SimpleDateFormat sdf = new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault());
             for (ItemEvent ev : relatedEvents) {
                 String line = sdf.format(new Date(ev.occurredAt())) + " · " + UiKit.eventTypeLabel(ev.type());
@@ -218,20 +320,29 @@ public final class CatalogDialogs {
         new MaterialAlertDialogBuilder(context)
                 .setTitle(location.name)
                 .setView(scroll)
-                .setPositiveButton("导航", (d, w) -> callbacks.onNavigate(location))
+                .setPositiveButton(location.status == Location.Status.LOCATED ? "AR 找它" : "去标注",
+                        (d, w) -> callbacks.onNavigate(location))
                 .setNeutralButton("编辑", (d, w) -> callbacks.onEditLocation(location))
                 .setNegativeButton("关闭", null)
                 .show();
+    }
+
+    private static String resolveRoomName(String mapId, List<SpatialMap> maps) {
+        if (mapId == null || maps == null) return null;
+        for (SpatialMap m : maps) {
+            if (mapId.equals(m.id())) return m.name();
+        }
+        return null;
     }
 
     private static void showItemActionSheet(Context context, Item item, List<Location> allLocations,
                                             DetailCallbacks callbacks) {
         boolean taken = "TAKEN".equals(item.status());
         String[] options = {
-                taken ? "标记为已归还" : "标记为已取用",
+                taken ? "标记为已放回" : "标记为已取出",
                 "编辑名称与备注",
-                "移动到其他地点",
-                "删除物品"
+                "移至其他地点",
+                "移除物品"
         };
         new MaterialAlertDialogBuilder(context)
                 .setTitle(item.name())
@@ -241,9 +352,9 @@ public final class CatalogDialogs {
                         case 1 -> callbacks.onEditItem(item);
                         case 2 -> showMoveItem(context, item, allLocations, targetId -> callbacks.onMoveItem(item, targetId));
                         case 3 -> new MaterialAlertDialogBuilder(context)
-                                .setTitle("删除物品")
-                                .setMessage("确定删除物品“" + item.name() + "”吗？")
-                                .setPositiveButton("删除", (dd, ww) -> callbacks.onDeleteItem(item))
+                                .setTitle("移除物品")
+                                .setMessage("确定移除物品“" + item.name() + "”吗？")
+                                .setPositiveButton("移除", (dd, ww) -> callbacks.onDeleteItem(item))
                                 .setNegativeButton("取消", null)
                                 .show();
                     }
