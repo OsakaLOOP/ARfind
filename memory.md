@@ -11,3 +11,4 @@
 - 模型导出入口为 `scripts/export_static_fp32.py`：把 `.download` 中的原始动态 ONNX 改写为固定形状 FP32 资产（提取器输入 640×480、关键点上限 512），写出 `app/src/main/assets/models/manifest.json` 与 `artifacts/model-export-report.json`，中间文件在 `.tooling/model-export`，两者都不进 Git。
 - `scripts/verify-models.py` 复核导出资产的输入输出签名、同图匹配与平移匹配，报告写入 `artifacts/model-verification.json`。改写前的资产备份在 `.tmp-diagnostic/assets-original`，其中包含已停用的离线 FP16 模型。
 - ARCore 同一 Session 的世界坐标可能逐帧更新。周期内对比读取前次成功相机锚点在当前帧的位姿，原始世界位姿差作为诊断数据保留。调查见 `docs/arcore-investigation-20260913.md`。
+- 实验源码、测试、文档、脚本和快照材料已归档至 `archive/experiments/`；新应用领域入口为 `app/src/main/java/com/arfind/lab/domain`，空间服务入口为 `app/src/main/java/com/arfind/lab/spatial/AbsolutePoseService.java`。

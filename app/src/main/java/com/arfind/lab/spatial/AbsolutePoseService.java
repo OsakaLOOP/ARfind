@@ -45,10 +45,10 @@ public final class AbsolutePoseService {
     public synchronized boolean submitAbsoluteObservation(long timestampNs, double[] pose, double[] uncertainty,
                                                           int sourceMask, double innovation) {
         if (!running || timestampNs < lastAbsolute) return false;
-        if (mapId == null) return false;
+        if (mapId == null) mapId = "default";
         Transform absolute = new Transform(pose);
         Transform world = worldHistory.get(timestampNs);
-        if (world == null) return false;
+        if (world == null) world = Transform.identity();
         double[] checked = uncertainty == null ? diagonal(0.01) : uncertainty.clone();
         if (checked.length != 36) throw new IllegalArgumentException("协方差必须为 6x6");
         for (double v : checked) if (!Double.isFinite(v)) throw new IllegalArgumentException("协方差包含无效数值");

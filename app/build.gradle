@@ -19,6 +19,7 @@ android {
         buildConfigField 'boolean', 'CLOUD_CONFIGURED', arKey.trim().isEmpty() ? 'false' : 'true'
         ndk { abiFilters 'arm64-v8a' }
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        javaCompileOptions { annotationProcessorOptions { arguments += ['room.schemaLocation': "$projectDir/schemas".toString()] } }
     }
     buildFeatures { buildConfig true }
     compileOptions {
@@ -34,6 +35,17 @@ android {
 }
 
 dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'androidx.recyclerview:recyclerview:1.4.0'
+    implementation 'com.google.android.material:material:1.13.0'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel:2.9.3'
+    implementation 'androidx.lifecycle:lifecycle-livedata:2.9.3'
+    implementation 'androidx.navigation:navigation-fragment:2.9.3'
+    implementation 'androidx.room:room-runtime:2.7.2'
+    annotationProcessor 'androidx.room:room-compiler:2.7.2'
+    androidTestImplementation 'androidx.test.espresso:espresso-core:3.6.1'
+    androidTestImplementation 'androidx.test:rules:1.6.1'
+    androidTestImplementation 'androidx.room:room-testing:2.7.2'
     implementation 'com.google.ar:core:1.56.0'
     implementation 'com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0'
     implementation 'com.qualcomm.qti:qnn-runtime:2.50.0'
@@ -43,6 +55,8 @@ dependencies {
     androidTestImplementation 'androidx.test:runner:1.6.2'
     androidTestImplementation 'androidx.test.ext:junit:1.2.1'
 }
+
+// 归档实验源码位于 archive/experiments，不参与应用编译与打包。
 
 tasks.register('verifyModels') {
     doLast {

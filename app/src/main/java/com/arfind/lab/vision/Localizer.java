@@ -1,6 +1,8 @@
 package com.arfind.lab.vision;
 
-import com.arfind.lab.core.*;
+import com.arfind.lab.vision.model.*;
+import com.arfind.lab.spatial.Transform;
+import com.arfind.lab.spatial.AbsolutePoseService;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.BooleanSupplier;
@@ -120,7 +122,7 @@ public final class Localizer implements AutoCloseable {
      * 3. 2 线程并发 LightGlue 匹配
      * 4. 多候选 SE(3) 切空间信息矩阵融合
      */
-    public Geometry.Solution locate(MapData map, Observation observation, AbsolutePoseProvider.Snapshot prior,
+    public Geometry.Solution locate(MapData map, Observation observation, AbsolutePoseService.Snapshot prior,
                                    BooleanSupplier cancelled, Consumer<ComputeProgress> progress) throws Exception {
         if (cancelled.getAsBoolean()) return null;
         long start = System.nanoTime();
@@ -232,7 +234,7 @@ public final class Localizer implements AutoCloseable {
     /**
      * 关键帧均值描述子余弦粗排 + ARCore 预测位姿空间加权。
      */
-    public List<MapData.Keyframe> rank(MapData map, Features query, AbsolutePoseProvider.Snapshot prior, BooleanSupplier cancelled) {
+    public List<MapData.Keyframe> rank(MapData map, Features query, AbsolutePoseService.Snapshot prior, BooleanSupplier cancelled) {
         if (map.frames.isEmpty()) return List.of();
 
         // 1. 计算查询帧均值描述子 (256 维 L2 归一化)
@@ -253,7 +255,7 @@ public final class Localizer implements AutoCloseable {
         }
 
         boolean hasPrior = prior != null && prior.mapFromCamera() != null && prior.confidence() > 0.2;
-        Transform priorPose = hasPrior ? prior.mapFromCamera() : null;
+        Transform priorPose = hasPrior ? new Transform(prior.mapFromCamera()) : null;
         float[] priorDir = hasPrior
             ? new float[]{(float)priorPose.m[8], (float)priorPose.m[9], (float)priorPose.m[10]}
             : null;

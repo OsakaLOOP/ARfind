@@ -3,9 +3,10 @@ package com.arfind.lab.vision;
 import android.content.Context;
 import ai.onnxruntime.*;
 import ai.onnxruntime.providers.NNAPIFlags;
-import com.arfind.lab.core.*;
-import com.arfind.lab.io.IoUtil;
-import com.arfind.lab.io.ExperimentStore;
+import com.arfind.lab.vision.model.*;
+import com.arfind.lab.spatial.Transform;
+import com.arfind.lab.data.JsonFiles;
+
 import org.json.*;
 import java.io.*;
 import java.nio.*;
@@ -90,15 +91,15 @@ public final class LightGlueEngine implements AutoCloseable {
         File target=new File(folder,name),stamp=new File(folder,name+".json");
         try {
             String revision;
-            try(InputStream in=context.getAssets().open("models/manifest.json")) { revision=new String(IoUtil.readAll(in),java.nio.charset.StandardCharsets.UTF_8); }
+            try(InputStream in=context.getAssets().open("models/manifest.json"); ByteArrayOutputStream out=new ByteArrayOutputStream()) { byte[] buffer=new byte[4096]; int count; while((count=in.read(buffer))>=0) out.write(buffer,0,count); revision=new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8); }
             if(target.isFile()&&stamp.isFile()) {
-                JSONObject saved=ExperimentStore.readJson(stamp);
+                JSONObject saved=JsonFiles.read(stamp);
                 if(revision.equals(saved.optString("revision"))&&target.length()==saved.optLong("bytes")) return target.getAbsolutePath();
             }
             android.util.AtomicFile file=new android.util.AtomicFile(target); FileOutputStream out=file.startWrite();
-            try(InputStream source=context.getAssets().open("models/"+name)) { IoUtil.copy(source,out); file.finishWrite(out); }
+            try(InputStream source=context.getAssets().open("models/"+name)) { byte[] buffer=new byte[8192]; int count; while((count=source.read(buffer))>=0) out.write(buffer,0,count); file.finishWrite(out); }
             catch(Exception e) { file.failWrite(out); throw e; }
-            ExperimentStore.writeJson(stamp,new JSONObject().put("revision",revision).put("bytes",target.length()));
+            JsonFiles.write(stamp,new JSONObject().put("revision",revision).put("bytes",target.length()));
         } catch(Exception e) { throw new IOException("模型准备失败："+name,e); }
         return target.getAbsolutePath();
     }

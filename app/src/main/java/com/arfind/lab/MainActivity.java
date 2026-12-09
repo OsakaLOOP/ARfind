@@ -1,306 +1,1141 @@
 package com.arfind.lab;
 
 import android.Manifest;
-import android.app.*;
-import android.content.*;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.Insets;
-import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
-import android.view.*;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.view.View;
 import android.widget.*;
-import com.arfind.lab.ar.*;
-import com.arfind.lab.vision.InferenceBenchmark;
-import com.google.ar.core.*;
-import org.json.*;
-import java.io.*;
-import java.util.Locale;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.lifecycle.ViewModelProvider;
+import com.google.android.material.bottomnavigation.BottomNavigationView;
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.color.DynamicColors;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.android.material.textfield.TextInputLayout;
+import com.google.ar.core.ArCoreApk;
+import com.google.ar.core.TrackingState;
+import com.arfind.lab.data.CatalogDatabase;
+import com.arfind.lab.data.RoomCatalogRepository;
+import com.arfind.lab.domain.CatalogUseCases;
+import com.arfind.lab.domain.Item;
+import com.arfind.lab.domain.Location;
+import com.arfind.lab.domain.SpatialMap;
+import com.arfind.lab.feature.AppViewModel;
+import com.arfind.lab.feature.ArSessionController;
+import com.arfind.lab.feature.AppGraph;
+import com.arfind.lab.feature.VisualCoordinator;
+import com.arfind.lab.spatial.AbsolutePoseService;
+import com.arfind.lab.spatial.Transform;
 
-public final class MainActivity extends Activity implements ExperimentController.Ui {
-    private static final int CAMERA_REQUEST=10,EXPORT_REQUEST=11;
-    private static final int BACKGROUND=0xff151719,SURFACE=0xff222629,TEXT=0xfff3f5f6,MUTED=0xffb4bfc5,ACCENT=0xff58dec0;
-    private GLSurfaceView cameraView;
-    private ExperimentController controller;
-    private LinearLayout root,controls,recordRows,experiment;
-    private FrameLayout body,preview;
-    private ScrollView records,controlScroll;
-    private DisplayManager displayManager;
-    private final DisplayManager.DisplayListener displayListener=new DisplayManager.DisplayListener() {
-        public void onDisplayAdded(int displayId) {}
-        public void onDisplayRemoved(int displayId) {}
-        public void onDisplayChanged(int displayId) { updateRotation(); }
-    };
-    private TextView status,tracking,mapSummary,result,recordStatus,performanceHud,computeHud,geometryHud,cameraOff;
-    private ProgressBar progress;
-    private Button mapButton,experimentButton,experimentTab,recordTab;
-    private ImageButton stopButton,menuButton,cameraButton;
-    private boolean slowRender;
-    private final android.os.Handler renderHandler=new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable renderHeartbeat=new Runnable() {
-        public void run() { if(resumed&&slowRender) { cameraView.requestRender(); renderHandler.postDelayed(this,250); } }
-    };
-    private RadioButton localMode,cloudMode;
-    private boolean resumed,installRequested,recordsVisible,selectedCloudMode;
-    private volatile int displayRotation;
-    private ExperimentController.Snapshot latest;
-    private JSONArray historyRecords=new JSONArray();
-    private String selectedMap="";
-    private int historyGeneration;
-    private ScrollView backendPage;
-    private TextView backendResults;
-    @Override public void onCreate(Bundle state) {
-        super.onCreate(state); getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        getWindow().setDecorFitsSystemWindows(false);
-        displayManager=getSystemService(DisplayManager.class);
-        controller=new ExperimentController(this,this);
-        cameraView=new GLSurfaceView(this); cameraView.setEGLContextClientVersion(3); cameraView.setPreserveEGLContextOnPause(true);
-        cameraView.setRenderer(new CameraRenderer(controller)); cameraView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
-        buildLayout();
+import java.text.SimpleDateFormat;
+import java.util.*;
+
+/**
+ * 主界面 Activity，承载“列表”、“AR”、“我的”三个顶级页面的纯代码构建与交互管理。
+ */
+public final class MainActivity extends AppCompatActivity {
+    private AppViewModel model;
+    private AbsolutePoseService poseService;
+    private ArSessionController ar;
+    private VisualCoordinator visual;
+    private FrameLayout arOverlay;
+    private TextView arContext;
+    private Location focusedLocation;
+
+    // 顶级页面容器
+    private ScrollView listPage;
+    private LinearLayout listContent;
+    private FrameLayout arPage;
+    private ScrollView minePage;
+    private LinearLayout mineContent;
+
+    // AR HUD 视图组件
+    private TextView arStatusText;
+    private TextView arPoseText;
+    private TextView arHintText;
+
+    private int dp(float v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
     }
-    private void buildLayout() {
-        root=new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(BACKGROUND);
-        root.setOnApplyWindowInsetsListener((view,insets)->{
-            Insets safe=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
-            view.setPadding(safe.left,safe.top,safe.right,safe.bottom); return insets;
-        });
-        LinearLayout header=row(); header.setPadding(dp(16),dp(3),dp(8),dp(3));
-        TextView title=text("ARfind",22,TEXT); title.setTypeface(null,Typeface.BOLD); header.addView(title,new LinearLayout.LayoutParams(0,dp(52),1)); title.setGravity(Gravity.CENTER_VERTICAL);
-        experimentTab=tab("实验",()->showRecords(false)); recordTab=tab("记录",()->showRecords(true));
-        header.addView(experimentTab); header.addView(recordTab);
-        menuButton=icon(android.R.drawable.ic_menu_more,"更多操作",this::openMenu); header.addView(menuButton,new LinearLayout.LayoutParams(dp(48),dp(48)));
-        root.addView(header);
-        body=new FrameLayout(this); root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
-        boolean landscape=getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;
-        experiment=new LinearLayout(this); experiment.setOrientation(landscape?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL); body.addView(experiment,new FrameLayout.LayoutParams(-1,-1));
-        preview=new FrameLayout(this); preview.setBackgroundColor(Color.BLACK); preview.addView(cameraView,new FrameLayout.LayoutParams(-1,-1));
-        experiment.addView(preview,landscape?new LinearLayout.LayoutParams(0,-1,1):new LinearLayout.LayoutParams(-1,0,1));
-        tracking=text("等待相机",12,TEXT); tracking.setPadding(dp(12),dp(8),dp(12),dp(8)); tracking.setBackgroundColor(0xcc151719);
-        FrameLayout.LayoutParams trackingParams=new FrameLayout.LayoutParams(-1,-2,Gravity.TOP); preview.addView(tracking,trackingParams);
-        TextView cameraLabel=text("CAMERA  /  ARCORE",11,Color.WHITE); cameraLabel.setPadding(dp(12),dp(6),dp(12),dp(6)); cameraLabel.setBackgroundColor(0x99151719);
-        preview.addView(cameraLabel,new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.START));
-        cameraOff=text("相机已暂停",18,TEXT); cameraOff.setGravity(Gravity.CENTER); cameraOff.setVisibility(View.GONE);
-        preview.addView(cameraOff,new FrameLayout.LayoutParams(-1,-1));
-        LinearLayout hud=new LinearLayout(this); hud.setOrientation(LinearLayout.VERTICAL); hud.setPadding(dp(12),dp(8),dp(12),dp(8)); hud.setBackgroundColor(0xdd151719);
-        performanceHud=text("",12,MUTED); computeHud=text("",13,TEXT); geometryHud=text("",12,ACCENT);
-        hud.addView(performanceHud); hud.addView(computeHud); hud.addView(geometryHud);
-        FrameLayout.LayoutParams hudParams=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM); hudParams.bottomMargin=dp(30); preview.addView(hud,hudParams);
-        controlScroll=new ScrollView(this); controlScroll.setFillViewport(false); controlScroll.setBackgroundColor(BACKGROUND);
-        int screenHeight=(int)(getResources().getDisplayMetrics().heightPixels/getResources().getDisplayMetrics().density);
-        experiment.addView(controlScroll,landscape?new LinearLayout.LayoutParams(dp(320),-1):new LinearLayout.LayoutParams(-1,dp(Math.min(310,Math.max(245,screenHeight*2/5)))));
-        controls=new LinearLayout(this); controls.setOrientation(LinearLayout.VERTICAL); controls.setPadding(dp(16),dp(10),dp(16),dp(12)); controlScroll.addView(controls);
-        RadioGroup modes=new RadioGroup(this); modes.setOrientation(RadioGroup.HORIZONTAL);
-        localMode=new RadioButton(this); localMode.setId(View.generateViewId()); localMode.setText("LightGlue"); localMode.setTextSize(14); localMode.setTextColor(TEXT);
-        cloudMode=new RadioButton(this); cloudMode.setId(View.generateViewId()); cloudMode.setText("Cloud Anchors"); cloudMode.setTextSize(14); cloudMode.setTextColor(TEXT);
-        modes.addView(localMode,new RadioGroup.LayoutParams(0,dp(44),1)); modes.addView(cloudMode,new RadioGroup.LayoutParams(0,dp(44),1));
-        if(selectedCloudMode) cloudMode.setChecked(true); else localMode.setChecked(true);
-        modes.setOnCheckedChangeListener((group,id)->{ selectedCloudMode=id==cloudMode.getId(); boolean selected=selectedCloudMode; cameraView.queueEvent(()->controller.setCloudMode(selected)); }); controls.addView(modes);
-        mapSummary=text("地图尚未建立",12,MUTED); controls.addView(mapSummary);
-        status=text("正在加载模型与地图",14,TEXT); status.setPadding(0,dp(7),0,dp(4)); controls.addView(status);
-        progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal); progress.setMax(1000); controls.addView(progress,new LinearLayout.LayoutParams(-1,dp(5)));
-        LinearLayout mapping=row(); mapButton=command("开始建图",()->{
-            if(latest!=null&&latest.mapping()) { cameraView.queueEvent(controller::stopMap); return; }
-            if(latest!=null&&latest.keyframes()>0) new AlertDialog.Builder(this).setTitle("建立新地图").setMessage("当前地图与参考将切换到新实验，已保存记录保留。").setNegativeButton("取消",null).setPositiveButton("开始",(d,w)->cameraView.queueEvent(controller::startMap)).show();
-            else cameraView.queueEvent(controller::startMap);
-        });
-        mapping.addView(mapButton,new LinearLayout.LayoutParams(0,dp(50),1)); stopButton=icon(android.R.drawable.ic_menu_close_clear_cancel,"停止当前操作",()->cameraView.queueEvent(()->controller.abort("cancelled_by_user")));
-        mapping.addView(stopButton,new LinearLayout.LayoutParams(dp(50),dp(50))); controls.addView(mapping);
-        cameraButton=icon(android.R.drawable.ic_menu_camera,"暂停相机",()->cameraView.queueEvent(controller::toggleCamera));
-        mapping.addView(cameraButton,new LinearLayout.LayoutParams(dp(50),dp(50)));
-        LinearLayout measurements=row(); experimentButton=command("单次定位",()->cameraView.queueEvent(controller::startExperiment));
-        measurements.addView(experimentButton,new LinearLayout.LayoutParams(0,dp(50),1)); controls.addView(measurements);
-        result=text("",13,ACCENT); result.setPadding(0,dp(6),0,0); controls.addView(result);
-        records=new ScrollView(this); records.setBackgroundColor(BACKGROUND); records.setFillViewport(true);
-        recordRows=new LinearLayout(this); recordRows.setOrientation(LinearLayout.VERTICAL); recordRows.setPadding(dp(16),dp(12),dp(16),dp(20)); records.addView(recordRows); body.addView(records,new FrameLayout.LayoutParams(-1,-1));
-        setContentView(root); root.requestApplyInsets(); showRecords(recordsVisible); updateRotation(); if(latest!=null) update(latest);
-    }
-    private void showRecords(boolean value) {
-        recordsVisible=value; records.setVisibility(value?View.VISIBLE:View.GONE);
-        experimentTab.setTextColor(value?MUTED:ACCENT); recordTab.setTextColor(value?ACCENT:MUTED);
-        if(value) refreshHistory();
-    }
-    private void refreshHistory() {
-        int request=++historyGeneration;
-        recordRows.removeAllViews(); recordRows.addView(text("正在读取实验记录",15,TEXT));
-        controller.history(values->runOnUiThread(()->{
-            if(isFinishing()||!recordsVisible||request!=historyGeneration) return;
-            historyRecords=values; renderHistory(values);
-        }));
-    }
-    private void renderHistory(JSONArray values) {
-        runOnUiThread(()->{
-            if(isFinishing()||!recordsVisible) return;
-            recordRows.removeAllViews();
-            LinearLayout toolbar=row(); recordStatus=text("实验记录 · "+values.length(),18,TEXT); toolbar.addView(recordStatus,new LinearLayout.LayoutParams(0,dp(48),1));
-            toolbar.addView(icon(android.R.drawable.ic_popup_sync,"刷新记录",this::refreshHistory),new LinearLayout.LayoutParams(dp(48),dp(48))); recordRows.addView(toolbar);
-            java.util.List<String> maps=new java.util.ArrayList<>(); maps.add("");
-            java.util.List<String> labels=new java.util.ArrayList<>(); labels.add("全部地图");
-            for(int i=0;i<values.length();i++) {
-                String map=values.optJSONObject(i).optString("map_id");
-                if(!maps.contains(map)) { maps.add(map); labels.add("地图 "+map.substring(0,Math.min(8,map.length()))); }
+
+    @Override
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        DynamicColors.applyToActivityIfAvailable(this);
+
+        // 初始化空间位姿服务
+        poseService = new AbsolutePoseService();
+        poseService.start();
+
+        // 初始化数据库与 ViewModel
+        model = new ViewModelProvider(this,
+                new AppViewModel.Factory(AppGraph.get(this).catalog))
+                .get(AppViewModel.class);
+        // 初始化 AR 会话控制器并注入位姿服务
+        ar = new ArSessionController(this);
+        ar.setPoseService(poseService);
+        ar.setStatusListener((statusText, trackingState) -> runOnUiThread(() -> updateArHud(statusText, trackingState)));
+        visual = new VisualCoordinator(this, AppGraph.get(this).maps, poseService);
+        ar.setVisualCoordinator(visual);
+
+        // 构建页面框架
+        shell();
+
+        // 观察数据状态
+        model.state().observe(this, s -> {
+            if (s != null) {
+                renderList(s);
             }
-            Spinner filter=new Spinner(this); ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels); filter.setAdapter(adapter);
-            int selected=Math.max(0,maps.indexOf(selectedMap)); filter.setSelection(selected); recordRows.addView(filter,new LinearLayout.LayoutParams(-1,dp(48)));
-            filter.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                public void onNothingSelected(AdapterView<?> parent) {}
-                public void onItemSelected(AdapterView<?> parent,View view,int position,long id) {
-                    if(!maps.get(position).equals(selectedMap)) { selectedMap=maps.get(position); renderHistory(historyRecords); }
+        });
+    }
+
+    /**
+     * 构建顶层导航框架与三页面常驻容器，杜绝反复销毁重建引起的 GL 竞态。
+     */
+    private void shell() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.rgb(248, 249, 250));
+
+        FrameLayout pagesContainer = new FrameLayout(this);
+
+        // 1. 列表页面容器
+        listPage = new ScrollView(this);
+        listPage.setFillViewport(true);
+        listContent = new LinearLayout(this);
+        listContent.setOrientation(LinearLayout.VERTICAL);
+        listContent.setPadding(dp(20), dp(18), dp(20), dp(16));
+        listPage.addView(listContent, new FrameLayout.LayoutParams(-1, -1));
+        pagesContainer.addView(listPage, new FrameLayout.LayoutParams(-1, -1));
+
+        // 2. AR 页面容器（常驻 GLSurfaceView 与 HUD）
+        arPage = new FrameLayout(this);
+        arPage.setVisibility(View.GONE);
+        GLSurfaceView glView = ar.createView();
+        arPage.addView(glView, new FrameLayout.LayoutParams(-1, -1));
+        buildArHud(arPage);
+        arOverlay = new FrameLayout(this);
+        arPage.addView(arOverlay, new FrameLayout.LayoutParams(-1, -1));
+        buildArInteraction();
+        pagesContainer.addView(arPage, new FrameLayout.LayoutParams(-1, -1));
+
+        // 3. “我的”页面容器
+        minePage = new ScrollView(this);
+        minePage.setFillViewport(true);
+        minePage.setVisibility(View.GONE);
+        mineContent = new LinearLayout(this);
+        mineContent.setOrientation(LinearLayout.VERTICAL);
+        mineContent.setPadding(dp(20), dp(20), dp(20), dp(20));
+        minePage.addView(mineContent, new FrameLayout.LayoutParams(-1, -1));
+        pagesContainer.addView(minePage, new FrameLayout.LayoutParams(-1, -1));
+
+        root.addView(pagesContainer, new LinearLayout.LayoutParams(-1, 0, 1.0f));
+
+        // 底部导航栏
+        BottomNavigationView nav = new BottomNavigationView(this);
+        nav.getMenu().add(0, 1, 0, "列表").setIcon(android.R.drawable.ic_menu_sort_by_size);
+        nav.getMenu().add(0, 2, 1, "AR").setIcon(android.R.drawable.ic_menu_camera);
+        nav.getMenu().add(0, 3, 2, "我的").setIcon(android.R.drawable.ic_menu_manage);
+        nav.setOnItemSelectedListener(item -> {
+            int id = item.getItemId();
+            if (id == 1) {
+                switchTab(1);
+            } else if (id == 2) {
+                switchTab(2);
+            } else if (id == 3) {
+                switchTab(3);
+            }
+            return true;
+        });
+        root.addView(nav, new LinearLayout.LayoutParams(-1, dp(72)));
+
+        setContentView(root);
+    }
+
+    /**
+     * 平滑切换页面 Tab，精确管理 AR 会话暂停与恢复，避免重复销毁 Surface。
+     */
+    private void switchTab(int tabIndex) {
+        if (tabIndex == 2) {
+            // 切入 AR
+            listPage.setVisibility(View.GONE);
+            minePage.setVisibility(View.GONE);
+            arPage.setVisibility(View.VISIBLE);
+            try {
+                ar.resume();
+            } catch (Exception e) {
+                Toast.makeText(this, "AR 初始化失败: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        } else {
+            // 切离 AR，暂停相机以节省资源
+            if (ar != null) {
+                ar.pause();
+            }
+            arPage.setVisibility(View.GONE);
+            if (tabIndex == 1) {
+                minePage.setVisibility(View.GONE);
+                listPage.setVisibility(View.VISIBLE);
+                AppViewModel.UiState s = model.state().getValue();
+                if (s != null) renderList(s);
+            } else if (tabIndex == 3) {
+                listPage.setVisibility(View.GONE);
+                minePage.setVisibility(View.VISIBLE);
+                renderMine();
+            }
+        }
+    }
+
+    // =========================================================================
+    // AR 页面与 HUD 构建
+    // =========================================================================
+
+    private void buildArHud(FrameLayout container) {
+        // 顶部 HUD 状态栏
+        MaterialCardView topCard = new MaterialCardView(this);
+        topCard.setCardBackgroundColor(Color.argb(210, 24, 26, 28));
+        topCard.setRadius(dp(12));
+        topCard.setStrokeColor(Color.argb(80, 255, 255, 255));
+        topCard.setStrokeWidth(dp(1));
+
+        LinearLayout topLayout = new LinearLayout(this);
+        topLayout.setOrientation(LinearLayout.VERTICAL);
+        topLayout.setPadding(dp(16), dp(10), dp(16), dp(10));
+
+        arStatusText = text("● ARCore 会话就绪", 14);
+        arStatusText.setTextColor(Color.rgb(130, 220, 130));
+        arStatusText.setTypeface(Typeface.DEFAULT_BOLD);
+        topLayout.addView(arStatusText);
+
+        arPoseText = text("空间位姿服务: 准备就绪 · 等待有效解算", 12);
+        arPoseText.setTextColor(Color.rgb(200, 205, 210));
+        topLayout.addView(arPoseText);
+
+        topCard.addView(topLayout);
+        FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        topParams.setMargins(dp(16), dp(24), dp(16), 0);
+        container.addView(topCard, topParams);
+
+        // 底部提示栏（通用指示文本，不添加准心）
+        MaterialCardView bottomCard = new MaterialCardView(this);
+        bottomCard.setCardBackgroundColor(Color.argb(200, 24, 26, 28));
+        bottomCard.setRadius(dp(12));
+        bottomCard.setStrokeColor(Color.argb(60, 255, 255, 255));
+        bottomCard.setStrokeWidth(dp(1));
+
+        LinearLayout bottomLayout = new LinearLayout(this);
+        bottomLayout.setOrientation(LinearLayout.VERTICAL);
+        bottomLayout.setPadding(dp(16), dp(12), dp(16), dp(12));
+
+        arHintText = text("平移镜头扫描室内环境，空间服务将自动解算并对齐绝对位姿", 13);
+        arHintText.setTextColor(Color.WHITE);
+        arHintText.setGravity(Gravity.CENTER);
+        bottomLayout.addView(arHintText);
+
+        bottomCard.addView(bottomLayout);
+        FrameLayout.LayoutParams bottomParams = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        bottomParams.setMargins(dp(16), 0, dp(16), dp(20));
+        container.addView(bottomCard, bottomParams);
+    }
+
+    private void buildArInteraction() {
+        View crosshair = new View(this) {
+            private final android.graphics.Paint paint = new android.graphics.Paint(1);
+            @Override protected void onDraw(android.graphics.Canvas c) {
+                super.onDraw(c); paint.setColor(Color.WHITE); paint.setStrokeWidth(dp(2));
+                float x=getWidth()/2f,y=getHeight()/2f; c.drawLine(x-dp(14),y,x+dp(14),y,paint); c.drawLine(x,y-dp(14),x,y+dp(14),paint);
+            }
+        };
+        arOverlay.addView(crosshair,new FrameLayout.LayoutParams(-1,-1));
+        arContext=text("对准收纳地点以创建或导航",13); arContext.setTextColor(Color.WHITE); arContext.setBackgroundColor(Color.argb(190,20,22,24)); arContext.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(-1,dp(42),Gravity.CENTER_HORIZONTAL|Gravity.CENTER_VERTICAL); cp.setMargins(dp(32),dp(42),dp(32),0); arOverlay.addView(arContext,cp);
+        LinearLayout actions=row();
+        MaterialButton create=new MaterialButton(this); create.setText("在准心处创建地点"); create.setIconResource(android.R.drawable.ic_input_add); create.setOnClickListener(v -> createAtCrosshair());
+        MaterialButton navigate=new MaterialButton(this); navigate.setText("导航到最近地点"); navigate.setIconResource(android.R.drawable.ic_media_play); navigate.setOnClickListener(v -> navigateToFocused());
+        actions.addView(create,new LinearLayout.LayoutParams(0,dp(46),1)); actions.addView(navigate,new LinearLayout.LayoutParams(0,dp(46),1));
+        FrameLayout.LayoutParams ap=new FrameLayout.LayoutParams(-1,dp(52),Gravity.BOTTOM); ap.setMargins(dp(16),0,dp(16),dp(86)); arOverlay.addView(actions,ap);
+        arOverlay.setOnTouchListener((v,e) -> { if(e.getAction()==android.view.MotionEvent.ACTION_UP) updateArContext(); return true; });
+    }
+    private void updateArContext() {
+        focusedLocation=null; AppViewModel.UiState s=model.state().getValue(); AbsolutePoseService.Snapshot snap=poseService.latest();
+        if(s==null||snap==null) { arContext.setText("正在获取空间位姿…"); return; }
+        double best=Double.MAX_VALUE;
+        for(Location l:s.data().locations()) if(l.status==Location.Status.LOCATED && l.mapFromLocation!=null) {
+            double d=new Transform(snap.mapFromCamera()).distance(new Transform(l.mapFromLocation));
+            if(d<best) {best=d; focusedLocation=l;}
+        }
+        arContext.setText(focusedLocation==null ? "准心处暂无地点 · 可创建新地点" : focusedLocation.name+" · 距离 "+String.format(Locale.getDefault(),"%.1f m",best));
+    }
+    private void createAtCrosshair() {
+        AbsolutePoseService.Snapshot s=poseService.latest();
+        if(s==null||s.status()==null||!"TRACKING".equals(s.status())) { Toast.makeText(this,"等待 AR 追踪稳定后再创建",Toast.LENGTH_SHORT).show(); return; }
+        locationDialog();
+    }
+    private void navigateToFocused() {
+        if(focusedLocation==null) { updateArContext(); if(focusedLocation==null) { Toast.makeText(this,"准心范围内没有已定位地点",Toast.LENGTH_SHORT).show(); return; } }
+        AbsolutePoseService.Snapshot s=poseService.latest(); if(s==null) return;
+        double d=new Transform(s.mapFromCamera()).distance(new Transform(focusedLocation.mapFromLocation));
+        arContext.setText("导航："+focusedLocation.name+" · "+String.format(Locale.getDefault(),"%.1f m",d)+" · 请沿准心方向移动");
+    }
+
+    private void updateArHud(String statusText, TrackingState state) {
+        if (arStatusText == null) return;
+        arStatusText.setText(statusText);
+        if (state == TrackingState.TRACKING) {
+            arStatusText.setTextColor(Color.rgb(100, 220, 130));
+        } else if (state == TrackingState.PAUSED) {
+            arStatusText.setTextColor(Color.rgb(255, 200, 80));
+        } else {
+            arStatusText.setTextColor(Color.rgb(240, 100, 100));
+        }
+
+        AbsolutePoseService.Snapshot snapshot = poseService != null ? poseService.latest() : null;
+        if (snapshot != null) {
+            int conf = (int) Math.round(snapshot.confidence() * 100);
+            arPoseText.setText("地图: " + (snapshot.mapId() != null ? snapshot.mapId() : "默认")
+                    + " · 置信度: " + conf + "% · 状态: " + snapshot.status());
+        } else {
+            arPoseText.setText("空间位姿服务: 正在接收帧数据…");
+        }
+    }
+
+    // =========================================================================
+    // 列表页面构建（三种视图模式、状态筛选与物品展示）
+    // =========================================================================
+
+    private void renderList(AppViewModel.UiState s) {
+        if (listContent == null) return;
+        listContent.removeAllViews();
+
+        // 1. 标题与说明
+        listContent.addView(text("我的空间", 26));
+        listContent.addView(text("长期记录收纳地点与物品", 14));
+
+        // 2. 统计指标栏
+        LinearLayout metrics = row();
+        metrics.addView(metric("地点", s.data().locations().size()));
+        metrics.addView(metric("物品", s.data().items().size()));
+        metrics.addView(metric("地图", s.data().maps().size()));
+        listContent.addView(metrics);
+
+        // 3. 搜索框
+        TextInputLayout search = new TextInputLayout(this);
+        search.setHint("搜索地点或物品名称");
+        TextInputEditText input = new TextInputEditText(this);
+        input.setSingleLine();
+        input.setText(s.query());
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence x, int a, int b, int c) {}
+            public void onTextChanged(CharSequence x, int a, int b, int c) {
+                if (!x.toString().equals(model.state().getValue().query())) {
+                    model.setQuery(x.toString());
+                }
+            }
+            public void afterTextChanged(android.text.Editable e) {}
+        });
+        search.addView(input);
+        listContent.addView(search, new LinearLayout.LayoutParams(-1, dp(62)));
+
+        // 4. 视图模式切换控件
+        LinearLayout viewRow = row();
+        String currentView = s.view() == null ? "FOLDERS" : s.view();
+        String[][] viewModes = {{"文件夹", "FOLDERS"}, {"时间线", "TIMELINE"}, {"紧凑网格", "GRID"}};
+        for (String[] pair : viewModes) {
+            MaterialButton b = new MaterialButton(this, null,
+                    pair[1].equals(currentView)
+                            ? com.google.android.material.R.attr.materialButtonOutlinedStyle
+                            : android.R.attr.borderlessButtonStyle);
+            b.setText(pair[0]);
+            b.setTextSize(13);
+            if (pair[1].equals(currentView)) {
+                b.setStrokeColor(android.content.res.ColorStateList.valueOf(Color.rgb(24, 100, 240)));
+                b.setStrokeWidth(dp(2));
+            }
+            b.setOnClickListener(v -> model.setView(pair[1]));
+            viewRow.addView(b, new LinearLayout.LayoutParams(0, dp(42), 1.0f));
+        }
+        listContent.addView(viewRow);
+
+        // 5. 状态筛选栏（全部 / 草稿 / 已定位 / 需更新）
+        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
+        filterScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setPadding(0, dp(4), 0, dp(6));
+
+        String currentFilter = s.filter() == null ? "ALL" : s.filter();
+        String[][] filters = {
+                {"全部", "ALL"},
+                {"草稿", "DRAFT"},
+                {"已定位", "LOCATED"},
+                {"需更新", "NEEDS_RELOCALIZATION"}
+        };
+        for (String[] f : filters) {
+            MaterialButton fb = new MaterialButton(this, null,
+                    f[1].equals(currentFilter)
+                            ? com.google.android.material.R.attr.materialButtonOutlinedStyle
+                            : android.R.attr.borderlessButtonStyle);
+            fb.setText(f[0]);
+            fb.setTextSize(12);
+            if (f[1].equals(currentFilter)) {
+                fb.setBackgroundColor(Color.rgb(230, 240, 255));
+                fb.setTextColor(Color.rgb(20, 80, 220));
+            }
+            fb.setOnClickListener(v -> model.setFilter(f[1]));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(38));
+            lp.setMargins(0, 0, dp(8), 0);
+            filterRow.addView(fb, lp);
+        }
+        filterScroll.addView(filterRow);
+        listContent.addView(filterScroll, new LinearLayout.LayoutParams(-1, -2));
+
+        // 6. 新建地点按钮
+        MaterialButton add = new MaterialButton(this);
+        add.setText("新建地点");
+        add.setIconResource(android.R.drawable.ic_input_add);
+        add.setOnClickListener(v -> locationDialog());
+        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(-1, dp(48));
+        addLp.setMargins(0, dp(4), 0, dp(10));
+        listContent.addView(add, addLp);
+
+        // 7. 加载与错误状态处理
+        if (s.loading()) {
+            listContent.addView(text("正在加载数据…", 15));
+            return;
+        }
+        if (s.error() != null) {
+            listContent.addView(text("加载失败：" + s.error(), 15));
+            MaterialButton retry = new MaterialButton(this);
+            retry.setText("重试");
+            retry.setOnClickListener(v -> model.refresh());
+            listContent.addView(retry);
+            return;
+        }
+
+        // 8. 数据过滤（过滤已归档、筛选状态、搜索关键词）
+        String q = s.query().toLowerCase(Locale.ROOT).trim();
+        List<Location> filteredLocations = new ArrayList<>();
+        Map<String, List<Item>> itemsByLoc = new HashMap<>();
+        for (Item item : s.data().items()) {
+            itemsByLoc.computeIfAbsent(item.locationId(), k -> new ArrayList<>()).add(item);
+        }
+
+        for (Location l : s.data().locations()) {
+            if (l.status == Location.Status.ARCHIVED) continue;
+            if (!currentFilter.equals("ALL") && !l.status.name().equals(currentFilter)) {
+                continue;
+            }
+            if (!q.isEmpty()) {
+                boolean matchLoc = l.name.toLowerCase(Locale.ROOT).contains(q);
+                boolean matchItem = itemsByLoc.getOrDefault(l.id, List.of()).stream()
+                        .anyMatch(i -> i.name().toLowerCase(Locale.ROOT).contains(q));
+                if (!matchLoc && !matchItem) continue;
+            }
+            filteredLocations.add(l);
+        }
+
+        if (filteredLocations.isEmpty()) {
+            TextView emptyHint = text(q.isEmpty() && currentFilter.equals("ALL")
+                    ? "当前暂无收纳地点，点击上方按钮创建新地点。"
+                    : "没有找到符合条件的地点。", 15);
+            emptyHint.setTextColor(Color.GRAY);
+            emptyHint.setGravity(Gravity.CENTER);
+            emptyHint.setPadding(0, dp(30), 0, dp(30));
+            listContent.addView(emptyHint);
+            return;
+        }
+
+        // 9. 根据视图模式进行分支渲染
+        switch (currentView) {
+            case "TIMELINE" -> renderTimelineView(filteredLocations, itemsByLoc);
+            case "GRID" -> renderGridView(filteredLocations, itemsByLoc);
+            case "FOLDERS" -> renderFoldersView(filteredLocations, itemsByLoc);
+            default -> renderFoldersView(filteredLocations, itemsByLoc);
+        }
+    }
+
+    /**
+     * 文件夹视图：标准卡片，展示地点、所属物品标签列表（可交互）与快捷操作。
+     */
+    private void renderFoldersView(List<Location> locations, Map<String, List<Item>> itemsByLoc) {
+        for (Location l : locations) {
+            MaterialCardView card = new MaterialCardView(this);
+            card.setRadius(dp(12));
+            card.setStrokeColor(Color.rgb(230, 233, 236));
+            card.setStrokeWidth(dp(1));
+            card.setCardBackgroundColor(Color.WHITE);
+
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(16), dp(14), dp(16), dp(14));
+
+            // 地点名称与状态胶囊
+            LinearLayout header = row();
+            TextView title = text(l.name, 18);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            header.addView(title, new LinearLayout.LayoutParams(0, -2, 1.0f));
+
+            TextView statusBadge = text(statusLabel(l), 12);
+            statusBadge.setTextColor(statusColor(l));
+            statusBadge.setBackgroundColor(statusBgColor(l));
+            statusBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
+            header.addView(statusBadge);
+            box.addView(header);
+
+            // 地点备注
+            if (l.metadata != null && !l.metadata.isBlank()) {
+                TextView note = text(l.metadata, 13);
+                note.setTextColor(Color.rgb(120, 125, 130));
+                box.addView(note);
+            }
+
+            // 所属物品列表展示
+            List<Item> items = itemsByLoc.getOrDefault(l.id, List.of());
+            LinearLayout itemsBox = new LinearLayout(this);
+            itemsBox.setOrientation(LinearLayout.VERTICAL);
+            itemsBox.setPadding(0, dp(8), 0, dp(8));
+
+            TextView itemsTitle = text("收纳物品 (" + items.size() + ")：", 13);
+            itemsTitle.setTextColor(Color.rgb(100, 105, 110));
+            itemsBox.addView(itemsTitle);
+
+            if (items.isEmpty()) {
+                TextView noneText = text("暂无物品，点击下方按钮添加", 12);
+                noneText.setTextColor(Color.GRAY);
+                itemsBox.addView(noneText);
+            } else {
+                // 物品标签流
+                LinearLayout itemFlow = new LinearLayout(this);
+                itemFlow.setOrientation(LinearLayout.HORIZONTAL);
+                itemFlow.setPadding(0, dp(4), 0, dp(4));
+
+                for (Item it : items) {
+                    MaterialButton itemChip = new MaterialButton(this, null,
+                            android.R.attr.borderlessButtonStyle);
+                    boolean isTaken = "TAKEN".equals(it.status());
+                    itemChip.setText((isTaken ? "[已取用] " : "[在库] ") + it.name());
+                    itemChip.setTextSize(11);
+                    itemChip.setBackgroundColor(isTaken ? Color.rgb(255, 240, 230) : Color.rgb(235, 248, 238));
+                    itemChip.setTextColor(isTaken ? Color.rgb(200, 80, 20) : Color.rgb(30, 140, 60));
+                    itemChip.setOnClickListener(v -> {
+                        model.toggleItem(it.id());
+                        Toast.makeText(this, it.name() + (isTaken ? " 已放回" : " 已取出"), Toast.LENGTH_SHORT).show();
+                    });
+                    LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(-2, dp(34));
+                    chipLp.setMargins(0, 0, dp(6), 0);
+                    itemFlow.addView(itemChip, chipLp);
+                }
+
+                HorizontalScrollView itemScroll = new HorizontalScrollView(this);
+                itemScroll.setHorizontalScrollBarEnabled(false);
+                itemScroll.addView(itemFlow);
+                itemsBox.addView(itemScroll);
+            }
+            box.addView(itemsBox);
+
+            // 操作按钮栏
+            LinearLayout actions = row();
+            MaterialButton addItemBtn = new MaterialButton(this, null,
+                    com.google.android.material.R.attr.materialButtonOutlinedStyle);
+            addItemBtn.setText("添加物品");
+            addItemBtn.setTextSize(12);
+            addItemBtn.setOnClickListener(v -> itemDialog(l.id));
+            actions.addView(addItemBtn, new LinearLayout.LayoutParams(0, dp(38), 1.0f));
+
+            View spacer = new View(this);
+            actions.addView(spacer, new LinearLayout.LayoutParams(dp(8), 1));
+
+            MaterialButton archiveBtn = new MaterialButton(this, null,
+                    android.R.attr.borderlessButtonStyle);
+            archiveBtn.setText("归档");
+            archiveBtn.setTextSize(12);
+            archiveBtn.setTextColor(Color.rgb(160, 40, 40));
+            archiveBtn.setOnClickListener(v -> {
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle("确认归档")
+                        .setMessage("确定要归档地点“" + l.name + "”吗？归档后可在存储管理中恢复。")
+                        .setPositiveButton("归档", (d, w) -> model.archive(l.id))
+                        .setNegativeButton("取消", null)
+                        .show();
+            });
+            actions.addView(archiveBtn, new LinearLayout.LayoutParams(-2, dp(38)));
+
+            box.addView(actions);
+            card.addView(box);
+            card.setOnClickListener(v -> showLocationDetails(l, items));
+
+            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(-1, -2);
+            cardLp.setMargins(0, 0, 0, dp(12));
+            listContent.addView(card, cardLp);
+        }
+    }
+
+    /**
+     * 时间线视图：按创建时间倒序排布，左侧时间轴，右侧详情卡片。
+     */
+    private void renderTimelineView(List<Location> locations, Map<String, List<Item>> itemsByLoc) {
+        List<Location> sorted = new ArrayList<>(locations);
+        sorted.sort((a, b) -> Long.compare(b.createdAt, a.createdAt));
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
+
+        for (Location l : sorted) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, dp(4), 0, dp(4));
+
+            // 左侧时间轴节点
+            LinearLayout axis = new LinearLayout(this);
+            axis.setOrientation(LinearLayout.VERTICAL);
+            axis.setGravity(Gravity.CENTER_HORIZONTAL);
+            axis.setPadding(0, dp(4), dp(12), 0);
+
+            View dot = new View(this);
+            dot.setBackgroundColor(Color.rgb(24, 100, 240));
+            axis.addView(dot, new LinearLayout.LayoutParams(dp(10), dp(10)));
+
+            View line = new View(this);
+            line.setBackgroundColor(Color.rgb(210, 215, 220));
+            axis.addView(line, new LinearLayout.LayoutParams(dp(2), -1, 1.0f));
+
+            row.addView(axis, new LinearLayout.LayoutParams(dp(24), -1));
+
+            // 右侧时间线卡片
+            MaterialCardView card = new MaterialCardView(this);
+            card.setRadius(dp(10));
+            card.setCardBackgroundColor(Color.WHITE);
+            card.setStrokeColor(Color.rgb(230, 233, 236));
+            card.setStrokeWidth(dp(1));
+
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+            TextView timeText = text(sdf.format(new Date(l.createdAt)), 12);
+            timeText.setTextColor(Color.rgb(130, 135, 140));
+            box.addView(timeText);
+
+            TextView title = text(l.name, 16);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            box.addView(title);
+
+            List<Item> items = itemsByLoc.getOrDefault(l.id, List.of());
+            TextView summary = text("状态: " + statusLabel(l) + " · 存放物品: " + items.size() + " 件", 13);
+            summary.setTextColor(Color.rgb(80, 85, 90));
+            box.addView(summary);
+
+            // 操作入口
+            LinearLayout actions = row();
+            MaterialButton addBtn = new MaterialButton(this, null,
+                    android.R.attr.borderlessButtonStyle);
+            addBtn.setText("添加物品");
+            addBtn.setTextSize(12);
+            addBtn.setOnClickListener(v -> itemDialog(l.id));
+            actions.addView(addBtn);
+
+            MaterialButton archiveBtn = new MaterialButton(this, null,
+                    android.R.attr.borderlessButtonStyle);
+            archiveBtn.setText("归档");
+            archiveBtn.setTextSize(12);
+            archiveBtn.setTextColor(Color.rgb(160, 40, 40));
+            archiveBtn.setOnClickListener(v -> model.archive(l.id));
+            actions.addView(archiveBtn);
+
+            box.addView(actions);
+            card.addView(box);
+            card.setOnClickListener(v -> showLocationDetails(l, items));
+            row.addView(card, new LinearLayout.LayoutParams(0, -2, 1.0f));
+
+            listContent.addView(row);
+        }
+    }
+
+    /**
+     * 紧凑网格视图：双列卡片排列，高密度展示关键指标，防止溢出。
+     */
+    private void renderGridView(List<Location> locations, Map<String, List<Item>> itemsByLoc) {
+        for (int i = 0; i < locations.size(); i += 2) {
+            LinearLayout gridRow = new LinearLayout(this);
+            gridRow.setOrientation(LinearLayout.HORIZONTAL);
+            gridRow.setPadding(0, 0, 0, dp(10));
+
+            Location left = locations.get(i);
+            gridRow.addView(buildGridCard(left, itemsByLoc.getOrDefault(left.id, List.of())),
+                    new LinearLayout.LayoutParams(0, -2, 1.0f));
+
+            if (i + 1 < locations.size()) {
+                View spacer = new View(this);
+                gridRow.addView(spacer, new LinearLayout.LayoutParams(dp(10), 1));
+                Location right = locations.get(i + 1);
+                gridRow.addView(buildGridCard(right, itemsByLoc.getOrDefault(right.id, List.of())),
+                        new LinearLayout.LayoutParams(0, -2, 1.0f));
+            } else {
+                View placeholder = new View(this);
+                gridRow.addView(placeholder, new LinearLayout.LayoutParams(0, 1, 1.0f));
+            }
+
+            listContent.addView(gridRow);
+        }
+    }
+
+    private View buildGridCard(Location l, List<Item> items) {
+        MaterialCardView card = new MaterialCardView(this);
+        card.setRadius(dp(10));
+        card.setCardBackgroundColor(Color.WHITE);
+        card.setStrokeColor(Color.rgb(230, 233, 236));
+        card.setStrokeWidth(dp(1));
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        TextView title = text(l.name, 15);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setSingleLine(true);
+        box.addView(title);
+
+        TextView badge = text(statusLabel(l), 11);
+        badge.setTextColor(statusColor(l));
+        box.addView(badge);
+
+        TextView count = text("物品: " + items.size() + " 件", 12);
+        count.setTextColor(Color.rgb(100, 105, 110));
+        box.addView(count);
+
+        LinearLayout actions = row();
+        MaterialButton addBtn = new MaterialButton(this, null,
+                android.R.attr.borderlessButtonStyle);
+        addBtn.setText("添加");
+        addBtn.setTextSize(11);
+        addBtn.setOnClickListener(v -> itemDialog(l.id));
+        actions.addView(addBtn, new LinearLayout.LayoutParams(0, dp(34), 1.0f));
+
+        MaterialButton arcBtn = new MaterialButton(this, null,
+                android.R.attr.borderlessButtonStyle);
+        arcBtn.setText("归档");
+        arcBtn.setTextSize(11);
+        arcBtn.setTextColor(Color.rgb(160, 40, 40));
+        arcBtn.setOnClickListener(v -> model.archive(l.id));
+        actions.addView(arcBtn, new LinearLayout.LayoutParams(0, dp(34), 1.0f));
+
+        box.addView(actions);
+        card.addView(box);
+        card.setOnClickListener(v -> showLocationDetails(l, items));
+        return card;
+    }
+
+    private void showLocationDetails(Location location, List<Item> items) {
+        StringBuilder message = new StringBuilder();
+        message.append("状态：").append(statusLabel(location)).append('\n');
+        message.append("坐标来源：").append(location.poseSource == null ? "未定位" : location.poseSource).append('\n');
+        message.append("坐标版本：v").append(location.coordinateVersion).append('\n');
+        message.append("位置质量：").append(Math.round(location.poseConfidence * 100)).append("%\n\n物品：");
+        if (items.isEmpty()) message.append("暂无");
+        else for (Item item : items) message.append("\n· ").append(item.name()).append("（").append(item.status()).append("）");
+        new MaterialAlertDialogBuilder(this).setTitle(location.name).setMessage(message)
+                .setPositiveButton("导航", (d,w) -> { focusedLocation=location; switchTab(2); updateArContext(); })
+                .setNeutralButton("编辑", (d,w) -> editLocationDialog(location))
+                .setNegativeButton("关闭", null).show();
+    }
+    private void editLocationDialog(Location location) {
+        LinearLayout layout=new LinearLayout(this); layout.setOrientation(LinearLayout.VERTICAL); layout.setPadding(dp(20),dp(8),dp(20),dp(8));
+        TextInputLayout name=new TextInputLayout(this); name.setHint("地点名称"); TextInputEditText ni=new TextInputEditText(this); ni.setText(location.name); name.addView(ni); layout.addView(name);
+        TextInputLayout note=new TextInputLayout(this); note.setHint("备注"); TextInputEditText no=new TextInputEditText(this); no.setText(location.metadata); note.addView(no); layout.addView(note);
+        new MaterialAlertDialogBuilder(this).setTitle("编辑地点").setView(layout).setNegativeButton("取消",null)
+                .setPositiveButton("保存",(d,w)->model.editLocation(location.id,ni.getText()==null?location.name:ni.getText().toString().trim(),no.getText()==null?"":no.getText().toString().trim())).show();
+    }
+
+    private String statusLabel(Location l) {
+        return switch (l.status) {
+            case DRAFT -> "草稿 · 未定位";
+            case LOCATED -> "已定位 " + Math.round(l.poseConfidence * 100) + "%";
+            case NEEDS_RELOCALIZATION -> "需更新定位";
+            case ARCHIVED -> "已归档";
+        };
+    }
+
+    private int statusColor(Location l) {
+        return switch (l.status) {
+            case DRAFT -> Color.rgb(110, 115, 120);
+            case LOCATED -> Color.rgb(20, 140, 50);
+            case NEEDS_RELOCALIZATION -> Color.rgb(210, 130, 20);
+            case ARCHIVED -> Color.rgb(150, 150, 150);
+        };
+    }
+
+    private int statusBgColor(Location l) {
+        return switch (l.status) {
+            case DRAFT -> Color.rgb(240, 242, 244);
+            case LOCATED -> Color.rgb(235, 248, 238);
+            case NEEDS_RELOCALIZATION -> Color.rgb(255, 245, 230);
+            case ARCHIVED -> Color.rgb(245, 245, 245);
+        };
+    }
+
+    // =========================================================================
+    // “我的”页面构建（6 项功能真实业务逻辑）
+    // =========================================================================
+
+    private void renderMine() {
+        if (mineContent == null) return;
+        mineContent.removeAllViews();
+
+        mineContent.addView(text("设置与管理", 26));
+        mineContent.addView(text("管理空间地图、系统权限与推理后端", 14));
+
+        LinearLayout spacer = new LinearLayout(this);
+        spacer.setPadding(0, dp(12), 0, 0);
+        mineContent.addView(spacer);
+
+        // 6 项核心功能入口
+        String[][] items = {
+                {"扫描与建图", "查看室内空间地图状态，创建或保存基准地图"},
+                {"地图管理", "浏览已保存空间地图版本与定位质量"},
+                {"权限状态", "检查并管理相机与空间定位必要权限"},
+                {"存储管理", "查看本地数据条目与清理/恢复归档数据"},
+                {"推理后端", "配置与查看 ONNX Runtime 硬件加速引擎"},
+                {"系统诊断", "查看传感器、模型资产与 ARCore 追踪状态"}
+        };
+
+        for (String[] it : items) {
+            MaterialCardView card = new MaterialCardView(this);
+            card.setRadius(dp(12));
+            card.setCardBackgroundColor(Color.WHITE);
+            card.setStrokeColor(Color.rgb(230, 233, 236));
+            card.setStrokeWidth(dp(1));
+
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(18), dp(14), dp(18), dp(14));
+
+            TextView title = text(it[0], 17);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            box.addView(title);
+
+            TextView subtitle = text(it[1], 13);
+            subtitle.setTextColor(Color.rgb(120, 125, 130));
+            box.addView(subtitle);
+
+            card.addView(box);
+            card.setOnClickListener(v -> onMineItemClicked(it[0]));
+
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.setMargins(0, 0, 0, dp(12));
+            mineContent.addView(card, lp);
+        }
+    }
+
+    private void onMineItemClicked(String title) {
+        switch (title) {
+            case "扫描与建图" -> showScanMappingDialog();
+            case "地图管理" -> showMapManagementDialog();
+            case "权限状态" -> showPermissionDialog();
+            case "存储管理" -> showStorageManagementDialog();
+            case "推理后端" -> showInferenceBackendDialog();
+            case "诊断", "系统诊断" -> showDiagnosticDialog();
+        }
+    }
+
+    /**
+     * 1. 扫描与建图：查看当前地图状态，支持创建/保存基准地图与重置位姿参考。
+     */
+    private void showScanMappingDialog() {
+        AbsolutePoseService.Snapshot s = poseService.latest();
+        String currentMap = s != null && s.mapId() != null ? s.mapId() : "默认地图";
+        long version = s != null ? s.referenceVersion() : 1L;
+
+        String msg = "当前活动地图: " + currentMap + "\n"
+                + "坐标版本: v" + version + "\n"
+                + "位姿解算状态: " + (s != null ? s.status() : "等待相机帧") + "\n\n"
+                + "建图说明：ARfind 采用 SuperPoint + LightGlue 视觉管线与 ARCore 联合对齐。您可创建新的基准地图或重置当前位姿对齐。";
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("扫描与建图")
+                .setMessage(msg)
+                .setPositiveButton("开始扫描", (d, w) -> {
+                    visual.begin();
+                    Toast.makeText(this, "扫描已开始，请在 AR 页面移动镜头", Toast.LENGTH_SHORT).show();
+                })
+                .setNeutralButton("重置位姿基准", (d, w) -> {
+                    poseService.resetReference();
+                    Toast.makeText(this, "已重置空间位姿参考", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    /**
+     * 2. 地图管理：展示数据库中已存地图，支持切换活动地图。
+     */
+    private void showMapManagementDialog() {
+        AppViewModel.UiState state = model.state().getValue();
+        List<SpatialMap> maps = state != null ? state.data().maps() : List.of();
+
+        if (maps.isEmpty()) {
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("地图管理")
+                    .setMessage("当前数据库中暂无保存的 SpatialMap。\n可通过“扫描与建图”生成默认基准地图。")
+                    .setPositiveButton("确定", null)
+                    .show();
+            return;
+        }
+
+        String[] items = new String[maps.size()];
+        for (int i = 0; i < maps.size(); i++) {
+            SpatialMap m = maps.get(i);
+            items[i] = m.id() + " (v" + m.coordinateVersion() + ") · 质量 " + Math.round(m.quality() * 100) + "%";
+        }
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("已保存地图列表")
+                .setItems(items, (dialog, which) -> {
+                    SpatialMap selected = maps.get(which);
+                    poseService.selectMap(selected.id(), selected.coordinateVersion());
+                    Toast.makeText(this, "已切换活动地图为: " + selected.id(), Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /**
+     * 3. 权限状态：动态检查相机与存储权限，支持直接申请或跳转系统设置。
+     */
+    private void showPermissionDialog() {
+        boolean hasCamera = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        String status = "相机权限 (CAMERA): " + (hasCamera ? "✅ 已授予" : "❌ 未授予") + "\n"
+                + "网络权限 (INTERNET): ✅ 已在清单配置\n\n"
+                + (hasCamera ? "所有核心定位与拍摄权限均已就绪。" : "AR 空间定位需要相机权限，请立即授权。");
+
+        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this)
+                .setTitle("权限状态")
+                .setMessage(status);
+
+        if (!hasCamera) {
+            builder.setPositiveButton("立即申请", (d, w) -> {
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, 42);
+            });
+            builder.setNeutralButton("前往系统设置", (d, w) -> {
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.fromParts("package", getPackageName(), null));
+                startActivity(intent);
+            });
+        } else {
+            builder.setPositiveButton("确定", null);
+        }
+        builder.show();
+    }
+
+    /**
+     * 4. 存储管理：展示数据统计指标，提供数据刷新与归档恢复功能。
+     */
+    private void showStorageManagementDialog() {
+        AppViewModel.UiState s = model.state().getValue();
+        int locCount = s != null ? s.data().locations().size() : 0;
+        int itemCount = s != null ? s.data().items().size() : 0;
+        int mapCount = s != null ? s.data().maps().size() : 0;
+        int eventCount = s != null ? s.data().events().size() : 0;
+
+        long archivedCount = s != null ? s.data().locations().stream()
+                .filter(l -> l.status == Location.Status.ARCHIVED).count() : 0;
+
+        String msg = "本地数据库 (Room / arfind.db)：\n"
+                + "· 地点总数: " + locCount + " (含 " + archivedCount + " 个已归档)\n"
+                + "· 物品总数: " + itemCount + "\n"
+                + "· 地图记录: " + mapCount + "\n"
+                + "· 空间变动事件: " + eventCount + "\n\n"
+                + "存储策略：数据采用 JSON payload 字段与外键完整性约束持久化。";
+
+        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this)
+                .setTitle("存储管理")
+                .setMessage(msg)
+                .setPositiveButton("刷新缓存", (d, w) -> {
+                    model.refresh();
+                    Toast.makeText(this, "数据已刷新", Toast.LENGTH_SHORT).show();
+                });
+
+        if (archivedCount > 0) {
+            builder.setNeutralButton("恢复所有归档地点", (d, w) -> {
+                if (s != null) {
+                    for (Location l : s.data().locations()) {
+                        if (l.status == Location.Status.ARCHIVED) {
+                            model.restore(l.id);
+                        }
+                    }
+                    Toast.makeText(this, "已恢复 " + archivedCount + " 个地点", Toast.LENGTH_SHORT).show();
                 }
             });
-            if(values.length()==0) { TextView empty=text("暂无已保存试次",14,MUTED); empty.setPadding(0,dp(20),0,0); recordRows.addView(empty); }
-            for(int i=0;i<values.length();i++) {
-                JSONObject item=values.optJSONObject(i); if(item==null) continue;
-                if(!selectedMap.isEmpty()&&!selectedMap.equals(item.optString("map_id"))) continue;
-                TextView heading=text(item.optString("title"),16,TEXT); heading.setTypeface(null,Typeface.BOLD); heading.setPadding(0,dp(20),0,dp(8)); recordRows.addView(heading);
-                TextView meta=text("地图 "+item.optString("map_id").substring(0,Math.min(8,item.optString("map_id").length()))+" · "+item.optString("metadata"),12,MUTED); recordRows.addView(meta);
-                TextView movement=text(item.optString("movement"),16,ACCENT); movement.setPadding(0,dp(12),0,dp(8)); movement.setTextIsSelectable(true); recordRows.addView(movement);
-                recordRows.addView(text(item.optString("quality"),13,TEXT));
-                TextView timing=text(item.optString("timing"),13,MUTED); timing.setPadding(0,dp(8),0,dp(4)); recordRows.addView(timing);
-                Button details=command("详细数据",()->showRecord(item)); recordRows.addView(details,new LinearLayout.LayoutParams(-1,dp(48)));
-                View divider=new View(this); divider.setBackgroundColor(SURFACE); recordRows.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
-            }
-        });
+        }
+        builder.setNegativeButton("关闭", null).show();
     }
-    private void showRecord(JSONObject item) {
-        ScrollView scroll=new ScrollView(this); TextView content=text(item.optString("detail"),13,TEXT); content.setTextIsSelectable(true); content.setPadding(dp(18),dp(12),dp(18),dp(12)); scroll.addView(content);
-        new AlertDialog.Builder(this).setTitle(item.optString("id")).setView(scroll).setPositiveButton("关闭",null).show();
+
+    /**
+     * 5. 推理后端：展示 ONNX Runtime 执行提供程序支持与模型参数。
+     */
+    private void showInferenceBackendDialog() {
+        String msg = "已配置推理提供程序 (Execution Provider)：\n"
+                + "· CPU Execution Provider (内置回退)\n"
+                + "· XNNPACK (ARM 浮点优化)\n"
+                + "· NNAPI (Android 硬件神经网络)\n"
+                + "· QNN GPU (高通神经处理单元)\n\n"
+                + "模型特征与管线参数：\n"
+                + "· 特征提取: SuperPoint FP32 (固定 512 关键点)\n"
+                + "· 匹配引擎: LightGlue FP32 (9 层自注意力/交叉注意力)\n"
+                + "· 预处理分辨率: 640×480 单通道灰度";
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("推理后端与模型")
+                .setMessage(msg)
+                .setPositiveButton("确定", null)
+                .show();
     }
-    private void openMenu() {
-        PopupMenu menu=new PopupMenu(this,menuButton);
-        menu.getMenu().add(0,1,0,"重启 AR 会话").setEnabled(latest!=null&&latest.idle());
-        menu.getMenu().add(0,2,1,"托管 Cloud Anchor").setEnabled(latest!=null&&latest.idle()&&latest.canHost());
-        menu.getMenu().add(0,3,2,"导出实验 ZIP").setEnabled(latest!=null&&latest.idle());
-        menu.getMenu().add(0,4,3,"推理后端");
-        menu.getMenu().add(0,5,4,"设备与模型");
-        menu.setOnMenuItemClickListener(item->{
-            if(item.getItemId()==1) cameraView.queueEvent(()->{
-                if(!controller.idle()) return; controller.resetSession();
-                try { Session session=createSession(); controller.attachSession(session); session.resume(); }
-                catch(Exception e) { message("会话启动失败："+e.getMessage()); }
-            });
-            else if(item.getItemId()==2) new AlertDialog.Builder(this).setTitle("托管 Cloud Anchor").setMessage("将本次场景特征提交至 Google ARCore 服务，有效期 1 天。").setNegativeButton("取消",null).setPositiveButton("托管",(d,w)->cameraView.queueEvent(controller::hostCloud)).show();
-            else if(item.getItemId()==3) {
-                Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ARfind-"+System.currentTimeMillis()+".zip"); startActivityForResult(intent,EXPORT_REQUEST);
-            } else if(item.getItemId()==4) showBackendPage();
-            else showDevice(); return true;
-        }); menu.show();
+
+    /**
+     * 6. 系统诊断：全面检查 ARCore、模型文件完整性与位姿服务。
+     */
+    private void showDiagnosticDialog() {
+        // 检查 ARCore 支持
+        ArCoreApk.Availability arAvail = ArCoreApk.getInstance().checkAvailability(this);
+
+        // 检查模型文件是否存在于 assets
+        boolean spOk = false, lgOk = false;
+        long spLen = 0, lgLen = 0;
+        try (var in = getAssets().open("models/superpoint_512.onnx")) {
+            spLen = in.available();
+            spOk = spLen > 100_000;
+        } catch (Exception ignored) {}
+        try (var in = getAssets().open("models/superpoint_lightglue.onnx")) {
+            lgLen = in.available();
+            lgOk = lgLen > 1_000_000;
+        } catch (Exception ignored) {}
+
+        AbsolutePoseService.Snapshot snap = poseService.latest();
+
+        String diag = "1. ARCore 支持状态: " + arAvail.name() + "\n"
+                + "2. 模型资产检查:\n"
+                + "   - superpoint_512.onnx: " + (spOk ? "✅ 正常 (" + (spLen / 1024) + " KB)" : "❌ 缺失") + "\n"
+                + "   - superpoint_lightglue.onnx: " + (lgOk ? "✅ 正常 (" + (lgLen / 1024) + " KB)" : "❌ 缺失") + "\n"
+                + "3. 空间位姿服务: " + (poseService.isRunning() ? "✅ 正在运行" : "❌ 未启动") + "\n"
+                + "   - 最新位姿: " + (snap != null ? "已捕获 (" + snap.status() + ")" : "暂无输入") + "\n"
+                + "4. 运行环境: Android API " + android.os.Build.VERSION.SDK_INT + " (" + android.os.Build.SUPPORTED_ABIS[0] + ")";
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("系统诊断报告")
+                .setMessage(diag)
+                .setPositiveButton("确定", null)
+                .show();
     }
-    private void showDevice() {
-        String text=android.os.Build.MANUFACTURER+" "+android.os.Build.MODEL+"\nAndroid "+android.os.Build.VERSION.RELEASE+" / API "+android.os.Build.VERSION.SDK_INT+"\n\nARCore 1.56.0\nONNX Runtime 1.23.2 · CPU 3 线程\nOpenCV 4.12.0\nSuperPoint 512 + LightGlue\n\nCloud API Key："+(BuildConfig.CLOUD_CONFIGURED?"已配置":"待配置")+"\n版本 "+BuildConfig.VERSION_NAME;
-        new AlertDialog.Builder(this).setTitle("设备与模型").setMessage(text).setPositiveButton("关闭",null).show();
+
+    // =========================================================================
+    // 对话框与辅助方法
+    // =========================================================================
+
+    private void locationDialog() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(dp(20), dp(10), dp(20), dp(10));
+
+        TextInputLayout nameField = new TextInputLayout(this);
+        nameField.setHint("地点名称 (必填)");
+        TextInputEditText nameInput = new TextInputEditText(this);
+        nameField.addView(nameInput);
+        layout.addView(nameField);
+
+        TextInputLayout noteField = new TextInputLayout(this);
+        noteField.setHint("备注说明 (可选)");
+        TextInputEditText noteInput = new TextInputEditText(this);
+        noteField.addView(noteInput);
+        layout.addView(noteField);
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("新建地点")
+                .setView(layout)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("创建", (d, w) -> {
+                    String name = nameInput.getText() == null ? "" : nameInput.getText().toString().trim();
+                    String note = noteInput.getText() == null ? "" : noteInput.getText().toString().trim();
+                    model.createLocation(name.isBlank() ? "未命名地点" : name, note);
+                })
+                .show();
     }
-    @Override protected void onResume() {
-        super.onResume(); resumed=true; updateRotation();
-        displayManager.registerDisplayListener(displayListener,new android.os.Handler(getMainLooper()));
-        if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED) { requestPermissions(new String[]{Manifest.permission.CAMERA},CAMERA_REQUEST); return; }
-        startCamera();
+
+    private void itemDialog(String locationId) {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(dp(20), dp(10), dp(20), dp(10));
+
+        TextInputLayout nameField = new TextInputLayout(this);
+        nameField.setHint("物品名称 (必填)");
+        TextInputEditText nameInput = new TextInputEditText(this);
+        nameField.addView(nameInput);
+        layout.addView(nameField);
+
+        TextInputLayout noteField = new TextInputLayout(this);
+        noteField.setHint("物品备注 (可选)");
+        TextInputEditText noteInput = new TextInputEditText(this);
+        noteField.addView(noteInput);
+        layout.addView(noteField);
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("添加物品")
+                .setView(layout)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", (d, w) -> {
+                    String name = nameInput.getText() == null ? "" : nameInput.getText().toString().trim();
+                    String note = noteInput.getText() == null ? "" : noteInput.getText().toString().trim();
+                    if (!name.isBlank()) {
+                        model.addItem(locationId, name, note);
+                    }
+                })
+                .show();
     }
-    private void startCamera() {
-        try {
-            if(ArCoreApk.getInstance().requestInstall(this,!installRequested)==ArCoreApk.InstallStatus.INSTALL_REQUESTED) { installRequested=true; return; }
-            if(controller.session()==null) controller.attachSession(createSession());
-            controller.resume(); cameraView.onResume(); if(slowRender) { renderHandler.removeCallbacks(renderHeartbeat); renderHandler.post(renderHeartbeat); }
-        } catch(Exception e) { cameraView.onResume(); message("ARCore 启动失败："+e.getClass().getSimpleName()+" "+e.getMessage()); }
+
+    private TextView text(String v, float s) {
+        TextView t = new TextView(this);
+        t.setText(v);
+        t.setTextSize(s);
+        t.setTextColor(Color.rgb(28, 31, 34));
+        t.setGravity(Gravity.CENTER_VERTICAL);
+        t.setPadding(0, dp(2), 0, dp(2));
+        return t;
     }
-    private Session createSession() throws Exception {
-        Session session=new Session(this);
-        try {
-            Config config=new Config(session); config.setFocusMode(Config.FocusMode.AUTO); config.setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE);
-            config.setPlaneFindingMode(Config.PlaneFindingMode.DISABLED); config.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
-            config.setCloudAnchorMode(BuildConfig.CLOUD_CONFIGURED?Config.CloudAnchorMode.ENABLED:Config.CloudAnchorMode.DISABLED);
-            session.configure(config); return session;
-        } catch(Exception e) { session.close(); throw e; }
+
+    private LinearLayout row() {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(0, dp(4), 0, dp(4));
+        return r;
     }
-    @Override protected void onPause() { resumed=false; renderHandler.removeCallbacks(renderHeartbeat); displayManager.unregisterDisplayListener(displayListener); cameraView.onPause(); controller.pause(); super.onPause(); }
-    @Override protected void onDestroy() { controller.close(); super.onDestroy(); }
-    @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] results) {
-        super.onRequestPermissionsResult(requestCode,permissions,results);
-        if(requestCode==CAMERA_REQUEST&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED) { if(resumed) startCamera(); }
-        else if(requestCode==CAMERA_REQUEST) { cameraView.onResume(); new AlertDialog.Builder(this).setTitle("需要相机权限").setMessage("在系统设置中允许 ARfind 使用相机。").setPositiveButton("打开设置",(d,w)->startActivity(new Intent(SettingsAction(),Uri.parse("package:"+getPackageName())))).setNegativeButton("关闭",null).show(); }
+
+    private TextView metric(String l, int n) {
+        TextView t = text(n + "\n" + l, 14);
+        t.setGravity(Gravity.CENTER);
+        t.setBackgroundColor(Color.WHITE);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, dp(58), 1.0f));
+        return t;
     }
-    private String SettingsAction() { return android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS; }
-    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
-        super.onActivityResult(requestCode,resultCode,data);
-        if(requestCode==EXPORT_REQUEST&&resultCode==RESULT_OK&&data!=null&&data.getData()!=null) {
-            try { OutputStream stream=getContentResolver().openOutputStream(data.getData()); if(stream!=null) cameraView.queueEvent(()->controller.export(stream)); }
-            catch(IOException e) { message("导出文件创建失败："+e.getMessage()); }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (ar != null) {
+            ar.pause();
         }
     }
-    @Override public void onConfigurationChanged(android.content.res.Configuration configuration) {
-        super.onConfigurationChanged(configuration);
-        // 只调整现有容器尺寸，保持 Surface 的父节点、GL 线程和 Session 连续。
-        updateRotation();
-        boolean landscape=configuration.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;
-        experiment.setOrientation(landscape?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
-        preview.setLayoutParams(landscape?new LinearLayout.LayoutParams(0,-1,1):new LinearLayout.LayoutParams(-1,0,1));
-        int height=configuration.screenHeightDp;
-        controlScroll.setLayoutParams(landscape?new LinearLayout.LayoutParams(dp(320),-1):new LinearLayout.LayoutParams(-1,dp(Math.min(310,Math.max(245,height*2/5)))));
-        root.requestApplyInsets();
-    }
-    private void updateRotation() { displayRotation=getDisplay()==null?0:getDisplay().getRotation(); }
-    public int rotation() { return displayRotation; }
-    @Override public void update(ExperimentController.Snapshot snapshot) {
-        runOnUiThread(()->{
-            if(isFinishing()) return;
-            boolean completed=latest!=null&&!latest.idle()&&snapshot.idle(); latest=snapshot;
-            if(completed&&recordsVisible) refreshHistory();
-            status.setText(snapshot.detail()); tracking.setText(snapshot.tracking()); mapSummary.setText("关键帧 "+snapshot.keyframes()+"   三维点 "+snapshot.points());
-            performanceHud.setText(snapshot.performance()); computeHud.setText(snapshot.computation()); geometryHud.setText(snapshot.geometry());
-            cameraOff.setVisibility(snapshot.cameraPaused()?View.VISIBLE:View.GONE);
-            cameraButton.setEnabled(snapshot.cameraPaused()||snapshot.canPauseCamera());
-            cameraButton.setColorFilter(snapshot.cameraPaused()?ACCENT:TEXT);
-            cameraButton.setAlpha(cameraButton.isEnabled()?1f:0.35f);
-            cameraButton.setContentDescription(snapshot.cameraPaused()?"恢复相机":"暂停相机"); cameraButton.setTooltipText(snapshot.cameraPaused()?"恢复相机":"采集后的计算与地图复算可暂停相机");
-            if(slowRender!=snapshot.cameraPaused()) {
-                slowRender=snapshot.cameraPaused(); cameraView.setRenderMode(slowRender?GLSurfaceView.RENDERMODE_WHEN_DIRTY:GLSurfaceView.RENDERMODE_CONTINUOUSLY);
-                renderHandler.removeCallbacks(renderHeartbeat); if(slowRender&&resumed) renderHandler.post(renderHeartbeat);
-            }
-            progress.setProgress((int)(snapshot.progress()*1000));
-            mapButton.setText(snapshot.mapping()?"完成建图":"开始建图"); mapButton.setEnabled((snapshot.idle()&&snapshot.ready())||snapshot.mapping());
-            experimentButton.setEnabled(snapshot.idle()&&snapshot.ready()&&snapshot.canReference()&&!snapshot.cameraPaused());
-            experimentButton.setText("单次定位");
-            stopButton.setEnabled(!snapshot.idle()&&!snapshot.state().equals("LOADING")&&!snapshot.state().equals("EXPORTING"));
-            localMode.setEnabled(snapshot.idle()); cloudMode.setEnabled(snapshot.idle()&&snapshot.cloudConfigured());
-            result.setText(snapshot.metrics());
-        });
-    }
-    public void message(String text) { runOnUiThread(()->{ if(!isFinishing()) Toast.makeText(this,text,Toast.LENGTH_LONG).show(); }); }
-    private void showBackendPage() {
-        if(backendPage!=null) { backendPage.setVisibility(View.VISIBLE); backendPage.bringToFront(); return; }
-        backendPage=new ScrollView(this); backendPage.setBackgroundColor(BACKGROUND);
-        LinearLayout content=new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL); content.setPadding(dp(16),dp(12),dp(16),dp(24)); backendPage.addView(content);
-        LinearLayout header=row(); header.addView(text("推理后端",20,TEXT),new LinearLayout.LayoutParams(0,dp(48),1));
-        header.addView(icon(android.R.drawable.ic_menu_close_clear_cancel,"关闭",()->backendPage.setVisibility(View.GONE)),new LinearLayout.LayoutParams(dp(48),dp(48))); content.addView(header);
-        var preferences=getSharedPreferences("arfind",MODE_PRIVATE);
-        TextView selection=text("默认配置 · 重启应用后生效",13,MUTED); content.addView(selection);
-        RadioGroup group=new RadioGroup(this); group.setOrientation(RadioGroup.VERTICAL);
-        String selected=preferences.getString("inference_configuration","qnn_gpu_fp32");
-        for(var config:InferenceBenchmark.configurations()) {
-            RadioButton option=new RadioButton(this); option.setId(View.generateViewId()); option.setText(config.id()); option.setTextColor(TEXT); option.setTextSize(14); option.setMinHeight(dp(44));
-            group.addView(option,new RadioGroup.LayoutParams(-1,-2)); option.setChecked(config.id().equals(selected));
-            option.setOnClickListener(v->{
-                boolean verified=config.id().equals("cpu_3")||config.id().equals("qnn_gpu_fp32");
-                try {
-                    JSONArray results=new JSONObject(preferences.getString("benchmark_json","{}")).optJSONArray("configurations");
-                    if(results!=null) for(int i=0;i<results.length();i++) { JSONObject result=results.getJSONObject(i); if(config.id().equals(result.optString("id"))) verified|=result.optBoolean("selection_verified"); }
-                } catch(JSONException ignored) {}
-                if(verified) { preferences.edit().putString("inference_configuration",config.id()).apply(); selection.setText("默认："+config.id()+" · 重启应用后生效"); }
-                else { group.clearCheck(); selection.setText(config.id()+" 尚未通过完整测试；默认配置保持 "+preferences.getString("inference_configuration","qnn_gpu_fp32")); }
-            });
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (poseService != null) {
+            poseService.stop();
         }
-        content.addView(group);
-        content.addView(command("开始基准测试",()->{ backendResults.setText("正在准备样本"); cameraView.queueEvent(controller::benchmarkInference); }),new LinearLayout.LayoutParams(-1,dp(48)));
-        backendResults=text(preferences.getString("benchmark_report","暂无测试结果"),14,TEXT); backendResults.setTextIsSelectable(true); backendResults.setPadding(0,dp(16),0,0); content.addView(backendResults);
-        body.addView(backendPage,new FrameLayout.LayoutParams(-1,-1));
+        if (visual != null) visual.close();
     }
-    public void benchmarkResults(String value) { runOnUiThread(()->{ if(!isFinishing()&&backendResults!=null) backendResults.setText(value); }); }
-    private TextView text(String value,int sp,int color) { TextView view=new TextView(this); view.setText(value); view.setTextSize(sp); view.setTextColor(color); view.setFontFeatureSettings("tnum"); view.setIncludeFontPadding(true); return view; }
-    private LinearLayout row() { LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); row.setGravity(Gravity.CENTER_VERTICAL); return row; }
-    private Button command(String title,Runnable action) { Button button=new Button(this); button.setText(title); button.setTextSize(14); button.setAllCaps(false); button.setTextColor(TEXT); button.setMinWidth(0); button.setMinimumWidth(0); button.setPadding(dp(6),0,dp(6),0); button.setOnClickListener(v->action.run()); return button; }
-    private Button tab(String title,Runnable action) { Button button=command(title,action); button.setBackgroundColor(Color.TRANSPARENT); button.setLayoutParams(new LinearLayout.LayoutParams(dp(56),dp(48))); return button; }
-    private ImageButton icon(int resource,String description,Runnable action) { ImageButton button=new ImageButton(this); button.setImageResource(resource); button.setColorFilter(TEXT); button.setBackgroundColor(Color.TRANSPARENT); button.setContentDescription(description); button.setTooltipText(description); button.setOnClickListener(v->action.run()); return button; }
-    private int dp(int value) { return Math.round(value*getResources().getDisplayMetrics().density); }
 }
