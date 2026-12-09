@@ -3,6 +3,7 @@ package com.arfind.lab.feature;
 import android.os.Handler;
 import android.os.Looper;
 import androidx.lifecycle.*;
+import com.arfind.lab.data.CatalogBackup;
 import com.arfind.lab.domain.*;
 import com.arfind.lab.spatial.AbsolutePoseService;
 import java.util.*;
@@ -60,11 +61,36 @@ public final class AppViewModel extends ViewModel {
     public void moveItem(String id, String target) { execute(() -> useCases.moveItem(id, target), null); }
 
     public void locate(String id, String name, String note, AbsolutePoseService.Snapshot s, double[] pose, Runnable done) {
+        locateWithCover(id, name, note, null, s, pose, done);
+    }
+
+    public void locateWithCover(String id, String name, String note, String coverUri,
+                                AbsolutePoseService.Snapshot s, double[] pose, Runnable done) {
         execute(() -> {
             String source = formatSource(s.sourceMask());
-            useCases.createOrLocate(id, name, note, s.mapId(), (int) s.referenceVersion(), pose,
+            useCases.createOrLocate(id, name, note, coverUri, s.mapId(), (int) s.referenceVersion(), pose,
                     s.covariance6x6(), source, s.confidence());
         }, done);
+    }
+
+    /** 一步随手记录：同时记录地点（支持空间坐标或实景封面）和首件物品。 */
+    public void quickCapture(String locName, String locNote, String coverUri,
+                             String itemName, String itemNote,
+                             AbsolutePoseService.Snapshot snapOrNull, double[] poseOrNull, Runnable done) {
+        execute(() -> {
+            if (snapOrNull != null && poseOrNull != null) {
+                useCases.quickCapture(locName, locNote, coverUri, itemName, itemNote,
+                        snapOrNull.mapId(), (int) snapOrNull.referenceVersion(), poseOrNull,
+                        snapOrNull.covariance6x6(), formatSource(snapOrNull.sourceMask()), snapOrNull.confidence());
+            } else {
+                useCases.quickCapture(locName, locNote, coverUri, itemName, itemNote,
+                        null, 0, null, null, null, 0);
+            }
+        }, done);
+    }
+
+    public void importBackup(CatalogBackup.BackupData backup, Runnable done) {
+        execute(() -> useCases.importBackup(backup.maps(), backup.locations(), backup.items(), backup.events()), done);
     }
 
     private static String formatSource(int mask) {

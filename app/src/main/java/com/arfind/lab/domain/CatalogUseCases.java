@@ -67,13 +67,19 @@ public final class CatalogUseCases {
 
     public void locate(String id, String mapId, int version, double[] pose, double[] covariance,
                        String source, double confidence) {
+        locate(id, null, mapId, version, pose, covariance, source, confidence);
+    }
+
+    public void locate(String id, String coverUri, String mapId, int version, double[] pose, double[] covariance,
+                       String source, double confidence) {
         repository.transaction(() -> {
             Location l = location(id);
             SpatialMap map = repository.maps().stream().filter(m -> m.id().equals(mapId)).findFirst()
-                    .orElseThrow(() -> new IllegalArgumentException("地图不存在"));
-            if (version != map.coordinateVersion()) throw new IllegalArgumentException("地图版本已变化，请重新定位");
+                    .orElseThrow(() -> new IllegalArgumentException("房间地图不存在"));
+            if (version != map.coordinateVersion()) throw new IllegalArgumentException("房间地图已更新，请重新校准");
             if (l.status == Location.Status.ARCHIVED) throw new IllegalArgumentException("请先恢复地点");
-            repository.save(new Location(l.id, l.name, l.coverImageUri, l.metadata, l.createdAt,
+            String resolvedCover = (coverUri != null && !coverUri.isBlank()) ? coverUri : l.coverImageUri;
+            repository.save(new Location(l.id, l.name, resolvedCover, l.metadata, l.createdAt,
                     System.currentTimeMillis(), mapId, pose, covariance, version, source, confidence, Location.Status.LOCATED));
         });
     }
@@ -94,13 +100,50 @@ public final class CatalogUseCases {
 
     public String createOrLocate(String id, String name, String note, String mapId, int version,
                                  double[] pose, double[] covariance, String source, double confidence) {
+        return createOrLocate(id, name, note, null, mapId, version, pose, covariance, source, confidence);
+    }
+
+    public String createOrLocate(String id, String name, String note, String coverUri, String mapId, int version,
+                                 double[] pose, double[] covariance, String source, double confidence) {
         final String[] result = new String[1];
         repository.transaction(() -> {
-            String target = id == null ? createLocation(name, note, null) : id;
-            locate(target, mapId, version, pose, covariance, source, confidence);
+            String target = id == null ? createLocation(name, note, coverUri) : id;
+            locate(target, coverUri, mapId, version, pose, covariance, source, confidence);
             result[0] = target;
         });
         return result[0];
+    }
+
+    /**
+     * 一步随手记录（One-Shot Capture）：在单事务内创建地点（支持自动绑定空间坐标或实景封面草稿）并同时放入首件物品。
+     */
+    public String quickCapture(String locName, String locNote, String coverUri,
+                               String itemName, String itemNote,
+                               String mapId, int version, double[] pose, double[] covariance,
+                               String source, double confidence) {
+        final String[] locIdHolder = new String[1];
+        repository.transaction(() -> {
+            String locId = createLocation(locName, locNote, coverUri);
+            if (mapId != null && pose != null && version >= 1) {
+                locate(locId, coverUri, mapId, version, pose, covariance, source, confidence);
+            }
+            if (itemName != null && !itemName.isBlank()) {
+                addItem(locId, itemName, itemNote, null);
+            }
+            locIdHolder[0] = locId;
+        });
+        return locIdHolder[0];
+    }
+
+    /** 原子恢复本地 JSON 备份数据（按外键依赖顺序写入 maps → locations → items → events）。 */
+    public void importBackup(List<SpatialMap> maps, List<Location> locations,
+                             List<Item> items, List<ItemEvent> events) {
+        repository.transaction(() -> {
+            if (maps != null) for (SpatialMap m : maps) repository.save(m);
+            if (locations != null) for (Location l : locations) repository.save(l);
+            if (items != null) for (Item it : items) repository.save(it);
+            if (events != null) for (ItemEvent ev : events) repository.save(ev);
+        });
     }
 
     public String addItem(String locationId, String name, String note, String imageUris) {

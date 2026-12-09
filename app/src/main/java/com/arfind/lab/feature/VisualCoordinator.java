@@ -1,7 +1,7 @@
 package com.arfind.lab.feature;
 
 import android.content.Context;
-import android.content.SharedPreferences;
+import com.arfind.lab.data.AppPreferences;
 import com.arfind.lab.data.VisualMapStore;
 import com.arfind.lab.domain.SpatialMap;
 import com.arfind.lab.spatial.*;
@@ -14,43 +14,60 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.opencv.android.OpenCVLoader;
 
-/** 单次在途推理与代次校验，支持先验加速定位、地图新建/版本升级扫描与后端持久化。 */
+/**
+ * 视觉空间记忆协调器：
+ * - 后台静默预热模型引擎，消除首次识别冷启动卡顿；
+ * - 接入帧质量门控，自动过滤暗光与运动模糊帧并给出自然语言引导；
+ * - 面向用户输出“空间覆盖度（0–100%）与行动指引”，绝不暴露帧数、点数、RMS 等内部实现指标；
+ * - 稳态高精度定位时静默增量扩充新视角关键帧，越用越准。
+ */
 public final class VisualCoordinator implements AutoCloseable {
-    private static final String PREF_NAME = "arfind";
-    private static final String KEY_BACKEND = "inference_backend";
+    public record ScanGuidance(int coveragePercent, boolean readyToFinish, String hint) {}
+
+    private static final long ENRICH_COOLDOWN_MS = 15_000L;
 
     private final Context context;
     private final VisualMapStore store;
     private final AbsolutePoseService poses;
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final AppPreferences prefs;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "arfind-vision");
+        t.setPriority(Thread.NORM_PRIORITY);
+        return t;
+    });
     private final AtomicBoolean busy = new AtomicBoolean();
     private volatile long generation;
     private volatile boolean closed, scanning;
-    private volatile String status = "请选择地图或开始扫描";
+    private volatile String status = "尚未选择房间空间";
     private volatile int frameCount, pointCount;
-    private volatile String targetMapName = "室内地图";
+    private volatile int coveragePercent;
+    private volatile boolean readyToFinish;
+    private volatile String targetMapName = "我的房间";
     private volatile String activeMapId;
+    private volatile String performanceMode;
+    private volatile LightGlueEngine.Backend backend = LightGlueEngine.Backend.AUTO;
+    private long lastEnrichWallMs;
     private MapData map;
     private int version = 1;
     private LightGlueEngine engine;
     private Localizer localizer;
-    private volatile LightGlueEngine.Backend backend;
 
     public VisualCoordinator(Context context, VisualMapStore store, AbsolutePoseService poses) {
         this.context = context.getApplicationContext();
         this.store = store;
         this.poses = poses;
-        this.backend = loadSavedBackend(this.context);
+        this.prefs = new AppPreferences(this.context);
+        this.performanceMode = prefs.performanceMode();
     }
 
-    private static LightGlueEngine.Backend loadSavedBackend(Context context) {
-        try {
-            SharedPreferences prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-            String saved = prefs.getString(KEY_BACKEND, LightGlueEngine.Backend.CPU.name());
-            return LightGlueEngine.Backend.valueOf(saved);
-        } catch (Exception ignored) {
-            return LightGlueEngine.Backend.CPU;
-        }
+    /** 后台静默预热视觉模型，避免用户首次进入 AR 时冷启动卡顿。 */
+    public void warmUp() {
+        if (closed) return;
+        worker.execute(() -> {
+            try {
+                initialize();
+            } catch (Exception ignored) {}
+        });
     }
 
     public String status() { return status; }
@@ -59,53 +76,67 @@ public final class VisualCoordinator implements AutoCloseable {
     public boolean scanning() { return scanning; }
     public boolean busy() { return busy.get(); }
     public LightGlueEngine.Backend backend() { return backend; }
+    public String performanceMode() { return performanceMode; }
     public String activeMapName() { return targetMapName; }
     public String activeMapId() { return activeMapId; }
+    public boolean hasActiveMap() { return activeMapId != null && frameCount > 0; }
     public boolean ready() { return !closed && !busy.get() && (scanning || frameCount > 0); }
     public void cancelPending() { generation++; }
 
+    public ScanGuidance scanGuidance() {
+        return new ScanGuidance(coveragePercent, readyToFinish, status);
+    }
+
     public void select(SpatialMap selected) {
+        if (selected == null) return;
         long token = ++generation;
         scanning = false;
         frameCount = 0;
         pointCount = 0;
+        coveragePercent = 0;
+        readyToFinish = false;
         activeMapId = selected.id();
         targetMapName = selected.name();
+        prefs.setLastActiveMapId(selected.id());
         poses.selectMap(selected.id(), selected.coordinateVersion());
+        status = "正在载入“" + selected.name() + "”…";
         worker.execute(() -> {
             try {
                 if (selected.assetPath() == null || selected.assetPath().isBlank()) {
-                    throw new IllegalStateException("该地图尚未绑定本地视觉资产文件");
+                    throw new IllegalStateException("该房间尚未建立空间记忆");
                 }
                 MapData loaded = store.load(selected.assetPath());
-                if (!loaded.id.equals(selected.id())) throw new IllegalStateException("地图文件标识不一致");
+                if (!loaded.id.equals(selected.id())) throw new IllegalStateException("房间记忆数据不匹配");
                 if (token != generation) return;
                 map = loaded;
                 version = selected.coordinateVersion();
                 frameCount = map.frames.size();
                 pointCount = map.pointCount();
-                status = "地图“" + selected.name() + "”已加载，请对准原收纳区域";
+                status = "请缓慢环顾“" + selected.name() + "”完成识别";
             } catch (Exception e) {
-                if (token == generation) status = "地图加载失败：" + e.getMessage();
+                if (token == generation) status = "无法载入该房间，建议重新扫描";
             }
         });
     }
 
     public void begin() {
-        begin(null, "室内地图");
+        begin(null, "我的房间");
     }
 
-    /** 开始新地图扫描或对已有地图重扫升级坐标版本（递增 coordinateVersion）。 */
+    /** 开始新房间扫描或对已有房间更新空间记忆。 */
     public void begin(SpatialMap existingOrNull, String mapName) {
         long token = ++generation;
         scanning = true;
         frameCount = 0;
         pointCount = 0;
+        coveragePercent = 0;
+        readyToFinish = false;
         poses.resetReference();
         String resolvedName = (mapName != null && !mapName.isBlank())
                 ? mapName.trim()
-                : (existingOrNull != null ? existingOrNull.name() : "室内地图");
+                : (existingOrNull != null ? existingOrNull.name() : "我的房间");
         targetMapName = resolvedName;
+        status = "请缓慢移动并环顾“" + resolvedName + "”";
         worker.execute(() -> {
             if (token != generation) return;
             map = new MapData();
@@ -117,7 +148,6 @@ public final class VisualCoordinator implements AutoCloseable {
             }
             activeMapId = map.id;
             map.createdWallMs = System.currentTimeMillis();
-            status = "扫描“" + resolvedName + "”(v" + version + ")：请缓慢横向移动，至少采集 3 帧";
         });
     }
 
@@ -126,24 +156,36 @@ public final class VisualCoordinator implements AutoCloseable {
         scanning = false;
         frameCount = 0;
         pointCount = 0;
+        coveragePercent = 0;
+        readyToFinish = false;
         status = "已取消扫描";
+    }
+
+    public void setPerformanceMode(String mode) {
+        generation++;
+        performanceMode = mode == null ? AppPreferences.MODE_AUTO : mode;
+        prefs.setPerformanceMode(performanceMode);
+        worker.execute(() -> {
+            closeEngine();
+            try {
+                initialize();
+            } catch (Exception ignored) {}
+        });
     }
 
     public void setBackend(LightGlueEngine.Backend value) {
         generation++;
-        backend = value;
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                .edit().putString(KEY_BACKEND, value.name()).apply();
-        worker.execute(() -> {
-            closeEngine();
-            status = "推理后端已切换：" + value.name();
-        });
+        backend = value == null ? LightGlueEngine.Backend.AUTO : value;
+        worker.execute(this::closeEngine);
     }
 
     private void initialize() throws Exception {
         if (engine != null) return;
-        if (!OpenCVLoader.initLocal()) throw new IllegalStateException("OpenCV 初始化失败");
-        engine = new LightGlueEngine(context, backend);
+        if (!OpenCVLoader.initLocal()) throw new IllegalStateException("视觉组件初始化失败");
+        LightGlueEngine.Configuration cfg = (backend != LightGlueEngine.Backend.AUTO)
+                ? LightGlueEngine.defaultConfiguration(backend)
+                : LightGlueEngine.forPerformanceMode(performanceMode);
+        engine = new LightGlueEngine(context, cfg, null);
         localizer = new Localizer(engine);
     }
 
@@ -157,41 +199,86 @@ public final class VisualCoordinator implements AutoCloseable {
             boolean accepted = false;
             try {
                 if (token != generation || map == null) return;
+                FrameQualityAnalyzer.Assessment quality = FrameQualityAnalyzer.assess(observation);
+                if (!quality.usable()) {
+                    if (scanning && !quality.userHint().isEmpty()) {
+                        status = quality.userHint();
+                    }
+                    return;
+                }
+
                 initialize();
                 if (scanning) {
                     if (map.frames.size() >= MapCodec.MAX_KEYFRAMES) {
-                        status = "已达 " + MapCodec.MAX_KEYFRAMES + " 帧上限，请点击完成保存地图";
+                        coveragePercent = 100;
+                        readyToFinish = true;
+                        status = "空间记忆已覆盖充分，点击“完成建立”即可使用";
                         return;
                     }
-                    if (!map.frames.isEmpty()
-                            && map.frames.get(map.frames.size() - 1).mapFromCamera.distance(observation.worldFromCamera) < 0.08) {
-                        status = "请缓慢横向移动至少 8 厘米（当前 " + frameCount + " 帧）";
+                    if (!Localizer.shouldAcceptKeyframe(map, observation.worldFromCamera)) {
+                        status = readyToFinish
+                                ? "已覆盖良好，可继续环顾其他角落或点击完成"
+                                : "请继续缓慢移动或转动镜头，覆盖更多区域";
                         return;
                     }
                     localizer.addKeyframe(map, observation, observation.worldFromCamera, p -> {});
                     accepted = true;
                     frameCount = map.frames.size();
                     pointCount = map.pointCount();
-                    status = "已采集 " + frameCount + " 帧 · " + pointCount + " 个空间点";
+                    updateScanProgress();
                 } else {
                     AbsolutePoseService.Snapshot prior = poses.latest();
-                    var result = localizer.locate(map, observation, prior, () -> token != generation, p -> {});
+                    long budget = (prior != null && prior.confidence() >= 0.55)
+                            ? Localizer.STEADY_VERIFY_BUDGET_MS
+                            : Localizer.DEFAULT_RELOCALIZE_BUDGET_MS;
+                    Localizer.LocateOutcome outcome = localizer.locateWithFeatures(
+                            map, observation, prior, budget, () -> token != generation, p -> {});
                     if (token == generation) {
+                        Geometry.Solution result = outcome == null ? null : outcome.solution();
                         boolean ok = result != null && poses.submitAbsoluteObservation(
                                 observation.timestampNs, result.mapFromCamera.m,
                                 result.covariance6x6, AbsolutePoseService.VISUAL, 0);
-                        status = ok
-                                ? "视觉定位成功 · 内点 " + result.inliers + " · RMS " + String.format(java.util.Locale.US, "%.2f px", result.reprojectionRms)
-                                : "尚未匹配，请缓慢移动对准收纳区";
+                        if (ok) {
+                            status = "已精准识别当前房间";
+                            // 稳态增量学习：在高精度定位时静默补充新视角，越用越准
+                            long now = System.currentTimeMillis();
+                            if (now - lastEnrichWallMs >= ENRICH_COOLDOWN_MS
+                                    && localizer.tryEnrichMap(map, observation, outcome.queryFeatures(), result)) {
+                                lastEnrichWallMs = now;
+                                frameCount = map.frames.size();
+                                pointCount = map.pointCount();
+                                try {
+                                    store.save(map, version);
+                                } catch (Exception ignored) {}
+                            }
+                        } else if (poses.latest() == null) {
+                            status = "正在识别“" + targetMapName + "”，请缓慢环顾四周";
+                        }
                     }
                 }
             } catch (Exception e) {
-                if (token == generation) status = "视觉处理失败：" + e.getMessage();
+                if (token == generation && scanning) {
+                    status = "画面处理中，请保持手机稳定";
+                }
             } finally {
                 captured.accept(accepted && token == generation);
                 busy.set(false);
             }
         });
+    }
+
+    private void updateScanProgress() {
+        double frameRatio = Math.min(1.0, frameCount / 10.0);
+        double pointRatio = Math.min(1.0, pointCount / 220.0);
+        coveragePercent = (int) Math.min(100, Math.round((frameRatio * 0.55 + pointRatio * 0.45) * 100));
+        readyToFinish = frameCount >= 3 && pointCount >= 30;
+        if (coveragePercent >= 85) {
+            status = "覆盖很充分，点击“完成建立”即可开始标注";
+        } else if (readyToFinish) {
+            status = "已可完成建立，也可以继续环顾收纳区提升准确度";
+        } else {
+            status = "正在记住空间结构，请缓慢移动并扫过周围收纳区";
+        }
     }
 
     public void finish(List<Transform> anchorPoses, Consumer<SpatialMap> saved) {
@@ -201,7 +288,7 @@ public final class VisualCoordinator implements AutoCloseable {
     public void finish(List<Transform> anchorPoses, String cloudAnchorId,
                        Consumer<SpatialMap> saved, Consumer<String> onError) {
         if (!scanning || !busy.compareAndSet(false, true)) {
-            onError.accept("当前没有正在进行的扫描，或正在处理上一帧");
+            onError.accept("正在处理当前画面，请稍等片刻再试");
             return;
         }
         long token = generation;
@@ -209,7 +296,7 @@ public final class VisualCoordinator implements AutoCloseable {
             try {
                 initialize();
                 if (map == null || map.frames.size() < 3) {
-                    throw new IllegalStateException("请至少采集 3 个不同视角（当前 " + (map == null ? 0 : map.frames.size()) + " 帧）");
+                    throw new IllegalStateException("记录范围还不够充分，请再缓慢移动拍几处不同角度");
                 }
                 List<Transform> resolvedPoses;
                 if (anchorPoses != null && anchorPoses.size() == map.frames.size()) {
@@ -222,7 +309,7 @@ public final class VisualCoordinator implements AutoCloseable {
                 }
                 MapData refined = localizer.refine(map, resolvedPoses, p -> {});
                 if (refined.pointCount() < 30) {
-                    throw new IllegalStateException("空间点不足（" + refined.pointCount() + "/30），请增加重叠视角后重试");
+                    throw new IllegalStateException("环境特征还不够丰富，请多扫几处有纹理的家具或柜体");
                 }
                 if (cloudAnchorId != null && !cloudAnchorId.isBlank()) {
                     refined.cloudAnchorId = cloudAnchorId.trim();
@@ -233,17 +320,20 @@ public final class VisualCoordinator implements AutoCloseable {
                 scanning = false;
                 frameCount = map.frames.size();
                 pointCount = map.pointCount();
+                coveragePercent = 100;
+                readyToFinish = true;
                 double quality = Math.min(1.0, pointCount / 300.0) * Math.min(1.0, frameCount / 6.0);
                 SpatialMap record = new SpatialMap(map.id, targetMapName, version, frameCount, pointCount,
                         quality, asset,
                         (refined.cloudAnchorId == null || refined.cloudAnchorId.isBlank()) ? null : refined.cloudAnchorId,
                         map.createdWallMs, System.currentTimeMillis());
+                prefs.setLastActiveMapId(record.id());
                 poses.selectMap(record.id(), record.coordinateVersion());
-                status = "地图“" + record.name() + "”(v" + record.coordinateVersion() + ") 已保存";
+                status = "“" + record.name() + "”空间记忆已建立";
                 saved.accept(record);
             } catch (Exception e) {
-                String msg = e.getMessage() == null ? "地图保存失败" : e.getMessage();
-                if (token == generation) status = "保存失败：" + msg;
+                String msg = e.getMessage() == null ? "空间记忆保存失败，请重试" : e.getMessage();
+                if (token == generation) status = msg;
                 onError.accept(msg);
             } finally {
                 busy.set(false);
