@@ -106,4 +106,71 @@ public final class DomainTest {
         uc.archive(locA);
         assertThrows(IllegalArgumentException.class, () -> uc.addItem(locA, "围巾", "", null));
     }
+
+    @Test
+    public void quickCaptureCreatesLocatedPlaceWithCoverAndItemAtomically() {
+        CatalogUseCases uc = new CatalogUseCases(new InMemoryRepositories.Catalog());
+        uc.saveMap(new SpatialMap("room-1", "客厅", 1, 10, 200, 0.85, "room-1-v1.bin", null, 100, 100));
+
+        String locId = uc.quickCapture(
+                "电视柜抽屉", "左起第二个", "file:///thumbs/tv.jpg",
+                "护照", "全家四本",
+                "room-1", 1, identityPose(), null, "VISUAL", 0.93);
+
+        CatalogUseCases.State state = uc.load();
+        assertEquals(1, state.locations().size());
+        Location loc = state.locations().get(0);
+        assertEquals(locId, loc.id);
+        assertEquals(Location.Status.LOCATED, loc.status);
+        assertEquals("file:///thumbs/tv.jpg", loc.coverImageUri);
+        assertEquals("room-1", loc.mapId);
+
+        assertEquals(1, state.items().size());
+        Item item = state.items().get(0);
+        assertEquals("护照", item.name());
+        assertEquals(locId, item.locationId());
+        assertEquals("STORED", item.status());
+        assertEquals(1, state.events().size());
+        assertEquals("ADDED", state.events().get(0).type());
+    }
+
+    @Test
+    public void quickCaptureWorksWithoutMapAsPhotoDraft() {
+        CatalogUseCases uc = new CatalogUseCases(new InMemoryRepositories.Catalog());
+
+        String locId = uc.quickCapture(
+                "玄关鞋柜", "顶层收纳盒", "file:///thumbs/shoe.jpg",
+                "备用钥匙", "蓝色挂绳",
+                null, 0, null, null, null, 0.0);
+
+        CatalogUseCases.State state = uc.load();
+        assertEquals(1, state.locations().size());
+        Location loc = state.locations().get(0);
+        assertEquals(locId, loc.id);
+        assertEquals(Location.Status.DRAFT, loc.status);
+        assertEquals("file:///thumbs/shoe.jpg", loc.coverImageUri);
+        assertEquals(1, state.items().size());
+        assertEquals("备用钥匙", state.items().get(0).name());
+    }
+
+    @Test
+    public void importBackupRestoresFullCatalogState() {
+        CatalogUseCases uc = new CatalogUseCases(new InMemoryRepositories.Catalog());
+        SpatialMap map = new SpatialMap("m-backup", "书房", 1, 12, 320, 0.88, "m-backup-v1.bin", null, 1000, 2000);
+        Location loc = new Location("l-backup", "书桌抽屉", "file:///thumbs/desk.jpg", "左侧",
+                1000, 2000, "m-backup", identityPose(), null, 1, "VISUAL", 0.91, Location.Status.LOCATED);
+        Item item = new Item("i-backup", "l-backup", "充电宝", null, "20000mAh", 1000, 2000, "STORED");
+        ItemEvent ev = new ItemEvent("e-backup", "i-backup", "ADDED", 1000, null, "l-backup", "", "USER");
+
+        uc.importBackup(List.of(map), List.of(loc), List.of(item), List.of(ev));
+
+        CatalogUseCases.State state = uc.load();
+        assertEquals(1, state.maps().size());
+        assertEquals("书房", state.maps().get(0).name());
+        assertEquals(1, state.locations().size());
+        assertEquals("书桌抽屉", state.locations().get(0).name);
+        assertEquals(1, state.items().size());
+        assertEquals("充电宝", state.items().get(0).name());
+        assertEquals(1, state.events().size());
+    }
 }

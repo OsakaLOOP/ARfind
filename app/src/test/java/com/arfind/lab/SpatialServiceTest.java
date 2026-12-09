@@ -74,6 +74,70 @@ public final class SpatialServiceTest {
     }
 
     @Test
+    public void consecutiveConsistentOutliersTriggerAutoRecovery() {
+        AbsolutePoseService s = new AbsolutePoseService();
+        s.start();
+        s.selectMap("room-recover", 1);
+        s.submitArFrame(1_000_000_000L, translate(0, 0, 0));
+        assertTrue(s.submitAbsoluteObservation(
+                1_000_000_000L, translate(1.0, 0, 0),
+                AbsolutePoseService.diagonal(0.01), AbsolutePoseService.VISUAL, 0));
+
+        // 首次大幅跳变（+4 米）暂存为待确认离群观测
+        s.submitArFrame(1_500_000_000L, translate(0, 0, 0));
+        assertFalse(s.submitAbsoluteObservation(
+                1_500_000_000L, translate(5.0, 0, 0),
+                AbsolutePoseService.diagonal(0.01), AbsolutePoseService.VISUAL, 0));
+
+        // 5 秒内第二次空间一致观测（5.05 米，与前次偏差 < 0.25m）触发自愈重锚定
+        s.submitArFrame(2_000_000_000L, translate(0, 0, 0));
+        assertTrue(s.submitAbsoluteObservation(
+                2_000_000_000L, translate(5.05, 0, 0),
+                AbsolutePoseService.diagonal(0.01), AbsolutePoseService.VISUAL, 0));
+        assertEquals(5.05, s.latest().mapFromCamera()[12], 1e-3);
+    }
+
+    @Test
+    public void adaptiveRefreshTriggersOnMotionOrTime() {
+        AbsolutePoseService s = new AbsolutePoseService();
+        s.start();
+        s.selectMap("room-refresh", 1);
+        Transform origin = new Transform(translate(0, 0, 0));
+
+        // 尚未定位时必须触发视觉刷新
+        assertTrue(s.needsVisualRefresh(1_000_000_000L, origin));
+
+        s.submitArFrame(1_000_000_000L, origin.m);
+        assertTrue(s.submitAbsoluteObservation(
+                1_000_000_000L, translate(1.0, 0, 0),
+                AbsolutePoseService.diagonal(0.01), AbsolutePoseService.VISUAL, 0));
+
+        // 刚定位完成且小幅移动（0.1m，1 秒后）无需频繁推理
+        assertFalse(s.needsVisualRefresh(2_000_000_000L, new Transform(translate(0.1, 0, 0))));
+
+        // 位移超过 0.6m 触发刷新
+        assertTrue(s.needsVisualRefresh(2_000_000_000L, new Transform(translate(0.7, 0, 0))));
+
+        // 原地停留超过 4 秒触发稳态校验
+        assertTrue(s.needsVisualRefresh(5_500_000_000L, origin));
+    }
+
+    @Test
+    public void signalLevelReflectsLocalizationState() {
+        AbsolutePoseService s = new AbsolutePoseService();
+        assertEquals(AbsolutePoseService.SignalLevel.NONE, s.signalLevel());
+        s.start();
+        s.selectMap("room-sig", 1);
+        assertEquals(AbsolutePoseService.SignalLevel.SEARCHING, s.signalLevel());
+
+        s.submitArFrame(1_000_000_000L, translate(0, 0, 0));
+        assertTrue(s.submitAbsoluteObservation(
+                1_000_000_000L, translate(0, 0, 0),
+                AbsolutePoseService.diagonal(0.01), AbsolutePoseService.VISUAL, 0));
+        assertEquals(AbsolutePoseService.SignalLevel.EXCELLENT, s.signalLevel());
+    }
+
+    @Test
     public void atInterpolatesHistorySnapshots() {
         AbsolutePoseService s = new AbsolutePoseService();
         s.start();

@@ -2,6 +2,7 @@ package com.arfind.lab;
 
 import com.arfind.lab.spatial.AbsolutePoseService;
 import com.arfind.lab.spatial.Transform;
+import com.arfind.lab.vision.FrameQualityAnalyzer;
 import com.arfind.lab.vision.SE3Fusion;
 import com.arfind.lab.vision.model.Features;
 import com.arfind.lab.vision.model.MapCodec;
@@ -10,6 +11,7 @@ import org.junit.Test;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 import static org.junit.Assert.*;
 
@@ -66,6 +68,107 @@ public final class VisionMathTest {
         assertEquals("ua-test-123", loaded.cloudAnchorId);
         assertEquals(65, loaded.frames.size());
         assertEquals(65, loaded.pointCount());
+    }
+
+    @Test
+    public void mapCodecV2CompressesAndPreservesDescriptorPrecision() throws Exception {
+        MapData map = new MapData();
+        map.id = "map-v2";
+        map.createdWallMs = 987654321L;
+        float[][] kpts = new float[64][2];
+        float[][] desc = new float[64][256];
+        for (int i = 0; i < 64; i++) {
+            kpts[i][0] = i * 4.5f;
+            kpts[i][1] = i * 3.0f;
+            for (int d = 0; d < 256; d++) {
+                desc[i][d] = (float) Math.sin((i + 1) * (d + 1) * 0.03) * 0.8f;
+            }
+        }
+        MapData.Keyframe kf = new MapData.Keyframe(
+                new Features(640, 480, kpts, desc), Transform.identity(), 500, 500, 320, 240, 1000L);
+        kf.points[0] = new double[]{0.3, -0.2, -1.8};
+        map.frames.add(kf);
+
+        ByteArrayOutputStream v1Out = new ByteArrayOutputStream();
+        MapCodec.writeV1(map, v1Out);
+        ByteArrayOutputStream v2Out = new ByteArrayOutputStream();
+        MapCodec.write(map, v2Out);
+
+        // v2 量化 + Deflate 压缩后体积应显著小于 v1
+        assertTrue("v2 should be smaller than v1", v2Out.size() < v1Out.size() * 0.65);
+
+        MapData loaded = MapCodec.read(new ByteArrayInputStream(v2Out.toByteArray()));
+        assertEquals(64, loaded.frames.get(0).features.keypoints.length);
+        for (int d = 0; d < 256; d++) {
+            assertEquals(desc[0][d], loaded.frames.get(0).features.descriptors[0][d], 1e-4f);
+        }
+    }
+
+    @Test(expected = IOException.class)
+    public void mapCodecV2DetectsCorruptedPayload() throws Exception {
+        MapData map = new MapData();
+        map.id = "map-crc";
+        float[][] kpts = new float[][]{{12f, 34f}};
+        float[][] desc = new float[][]{new float[256]};
+        desc[0][5] = 0.5f;
+        map.frames.add(new MapData.Keyframe(
+                new Features(640, 480, kpts, desc), Transform.identity(), 500, 500, 320, 240, 1L));
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        MapCodec.write(map, out);
+        byte[] corrupted = out.toByteArray();
+        corrupted[corrupted.length - 1] ^= 0x55;
+        MapCodec.read(new ByteArrayInputStream(corrupted));
+    }
+
+    @Test
+    public void mapCodecReadsLegacyV1Format() throws Exception {
+        MapData map = new MapData();
+        map.id = "legacy-v1";
+        float[][] kpts = new float[][]{{15f, 25f}};
+        float[][] desc = new float[][]{new float[256]};
+        desc[0][10] = 0.75f;
+        map.frames.add(new MapData.Keyframe(
+                new Features(640, 480, kpts, desc), Transform.identity(), 500, 500, 320, 240, 42L));
+
+        ByteArrayOutputStream v1Out = new ByteArrayOutputStream();
+        MapCodec.writeV1(map, v1Out);
+        MapData loaded = MapCodec.read(new ByteArrayInputStream(v1Out.toByteArray()));
+        assertEquals("legacy-v1", loaded.id);
+        assertEquals(0.75f, loaded.frames.get(0).features.descriptors[0][10], 1e-6f);
+    }
+
+    @Test
+    public void frameQualityAnalyzerRejectsDarkOverexposedAndBlurryFrames() {
+        int w = 160, h = 120;
+        byte[] dark = new byte[w * h];
+        Arrays.fill(dark, (byte) 10);
+        FrameQualityAnalyzer.Assessment darkRes = FrameQualityAnalyzer.assess(dark, w, h);
+        assertFalse(darkRes.usable());
+        assertEquals(FrameQualityAnalyzer.Issue.TOO_DARK, darkRes.issue());
+
+        byte[] bright = new byte[w * h];
+        Arrays.fill(bright, (byte) 250);
+        FrameQualityAnalyzer.Assessment brightRes = FrameQualityAnalyzer.assess(bright, w, h);
+        assertFalse(brightRes.usable());
+        assertEquals(FrameQualityAnalyzer.Issue.TOO_BRIGHT, brightRes.issue());
+
+        byte[] flat = new byte[w * h];
+        Arrays.fill(flat, (byte) 120);
+        FrameQualityAnalyzer.Assessment blurRes = FrameQualityAnalyzer.assess(flat, w, h);
+        assertFalse(blurRes.usable());
+        assertEquals(FrameQualityAnalyzer.Issue.MOTION_BLUR, blurRes.issue());
+
+        // 高纹理棋盘格应判定为清晰可用
+        byte[] sharp = new byte[w * h];
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                sharp[y * w + x] = (byte) (((x + y) & 1) == 0 ? 60 : 190);
+            }
+        }
+        FrameQualityAnalyzer.Assessment okRes = FrameQualityAnalyzer.assess(sharp, w, h);
+        assertTrue(okRes.usable());
+        assertEquals(FrameQualityAnalyzer.Issue.OK, okRes.issue());
     }
 
     @Test(expected = IOException.class)
