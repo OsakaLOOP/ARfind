@@ -1,5 +1,112 @@
 package com.arfind.lab;
-import com.arfind.lab.spatial.AbsolutePoseService; import org.junit.Test; import static org.junit.Assert.*;
+
+import com.arfind.lab.spatial.AbsolutePoseService;
+import com.arfind.lab.spatial.Transform;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
 public final class SpatialServiceTest {
- @Test public void publishesAbsolutePoseAndVersion(){ AbsolutePoseService s=new AbsolutePoseService(); s.start(); double[] p=new double[16]; p[0]=p[5]=p[10]=p[15]=1; s.submitAbsoluteObservation(10,p,null,1,0); assertEquals(10,s.latest().timestampNs()); s.resetReference(); assertNull(s.latest()); }
+    private static double[] translate(double x, double y, double z) {
+        return new double[]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1};
+    }
+
+    @Test
+    public void publishesAbsolutePoseAndVersion() {
+        AbsolutePoseService s = new AbsolutePoseService();
+        s.start();
+        s.selectMap("room-a", 2);
+        assertTrue(s.submitAbsoluteObservation(10, translate(1, 0, 0), null, AbsolutePoseService.VISUAL, 0));
+        assertEquals(10, s.latest().timestampNs());
+        assertEquals(2L, s.latest().referenceVersion());
+        assertEquals("room-a", s.latest().mapId());
+        s.resetReference();
+        assertNull(s.latest());
+    }
+
+    @Test
+    public void timeAlignedObservationInterpolatesWorldPose() {
+        AbsolutePoseService s = new AbsolutePoseService();
+        s.start();
+        s.selectMap("room-b", 1);
+        // ARCore 相机从 x=0 匀速移动到 x=2（间隔 100ms）
+        s.submitArFrame(1_000_000_000L, translate(0.0, 0.0, 0.0));
+        s.submitArFrame(1_100_000_000L, translate(2.0, 0.0, 0.0));
+
+        // 视觉观测时间戳落在中间 1.05s，真实地图平移偏移为 +5m（故相机在地图系 x = 1.0 + 5.0 = 6.0）
+        boolean ok = s.submitAbsoluteObservation(
+                1_050_000_000L, translate(6.0, 0.0, 0.0),
+                AbsolutePoseService.diagonal(0.01), AbsolutePoseService.VISUAL, 0);
+        assertTrue(ok);
+
+        // 最新输出对应 1.10s 帧（world x=2.0），应精确推算出 map x = 2.0 + 5.0 = 7.0
+        AbsolutePoseService.Snapshot latest = s.latest();
+        assertNotNull(latest);
+        assertEquals(1_100_000_000L, latest.timestampNs());
+        assertEquals(7.0, latest.mapFromCamera()[12], 1e-3);
+    }
+
+    @Test
+    public void rejectsOutlierAndFusesConsistentCloudAndVisualObservations() {
+        AbsolutePoseService s = new AbsolutePoseService();
+        s.start();
+        s.selectMap("room-c", 1);
+        s.submitArFrame(1_000_000_000L, translate(0, 0, 0));
+        assertTrue(s.submitAbsoluteObservation(
+                1_000_000_000L, translate(1.0, 0, 0),
+                AbsolutePoseService.diagonal(0.01), AbsolutePoseService.VISUAL, 0));
+
+        // 严重离群跳变（+5 米）应被马氏门控拒绝
+        assertFalse(s.submitAbsoluteObservation(
+                1_100_000_000L, translate(6.0, 0, 0),
+                AbsolutePoseService.diagonal(0.01), AbsolutePoseService.CLOUD, 0));
+
+        // 一致的多源 Cloud Anchor 观测（1.02 米）应通过门控并完成融合
+        s.submitArFrame(1_100_000_000L, translate(0, 0, 0));
+        assertTrue(s.submitAbsoluteObservation(
+                1_100_000_000L, translate(1.02, 0, 0),
+                AbsolutePoseService.diagonal(0.01), AbsolutePoseService.CLOUD, 0));
+        AbsolutePoseService.Snapshot snap = s.latest();
+        assertTrue((snap.sourceMask() & AbsolutePoseService.VISUAL) != 0);
+        assertTrue((snap.sourceMask() & AbsolutePoseService.CLOUD) != 0);
+        assertTrue(snap.mapFromCamera()[12] > 1.0 && snap.mapFromCamera()[12] < 1.02);
+        // 融合后方差应小于单源方差
+        assertTrue(snap.covariance6x6()[0] < 0.01);
+    }
+
+    @Test
+    public void atInterpolatesHistorySnapshots() {
+        AbsolutePoseService s = new AbsolutePoseService();
+        s.start();
+        s.selectMap("room-d", 1);
+        s.setWorldReference(translate(0, 0, 0), AbsolutePoseService.VISUAL);
+        s.submitArFrame(2_000_000_000L, translate(0, 0, 0));
+        s.submitArFrame(2_200_000_000L, translate(4, 0, 0));
+
+        AbsolutePoseService.Snapshot mid = s.at(2_100_000_000L);
+        assertNotNull(mid);
+        assertEquals(2.0, mid.mapFromCamera()[12], 1e-3);
+    }
+
+    @Test
+    public void transformProjectRespectsArCoreForwardNegativeZ() {
+        Transform cam = Transform.identity(); // ARCore 相机在原点，朝向 -Z
+        // 正前方 2 米的点应成功投影到主点 (320, 240)
+        float[] front = Transform.project(cam, new double[]{0, 0, -2.0}, 500, 500, 320, 240);
+        assertNotNull(front);
+        assertEquals(320f, front[0], 1e-3f);
+        assertEquals(240f, front[1], 1e-3f);
+
+        // 相机右上方 (+0.5, +0.5, -2.0)：图像 Y 轴向下，故像素应为 (320+125, 240-125)
+        float[] upRight = Transform.project(cam, new double[]{0.5, 0.5, -2.0}, 500, 500, 320, 240);
+        assertNotNull(upRight);
+        assertEquals(445f, upRight[0], 1e-3f);
+        assertEquals(115f, upRight[1], 1e-3f);
+
+        // 相机后方 (+Z) 的点必须返回 null
+        assertNull(Transform.project(cam, new double[]{0, 0, 2.0}, 500, 500, 320, 240));
+
+        // 导航方位角：正右方 (2, 0, 0) 应为 +90 度
+        double[] bearing = Transform.cameraBearingRadians(cam, new double[]{2.0, 0, 0});
+        assertEquals(90.0, Math.toDegrees(bearing[0]), 1e-3);
+    }
 }

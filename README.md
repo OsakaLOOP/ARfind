@@ -19,6 +19,7 @@
 - [数据模型](docs/data-model.md)：地点、物品和地图实体。
 - [空间服务](docs/spatial-services.md)：绝对位姿服务接口。
 - [界面规范](docs/ui-spec.md)：首版页面与交互状态。
+- [实现差距与追踪](docs/gap-analysis.md)：代码与设计文档逐层核对缺口及修复验收状态。
 - [优化方案](archive/experiments/docs/optimization-plan.md)：召回管线、建图复算、推理后端与实时绝对定位的实施顺序。
 - [加速优化交接记录](archive/experiments/docs/acceleration-handoff.md)：算子路由证据、固定形状 FP32 导出与真机待测项目。
 - [ARCore 实测调查](archive/experiments/docs/arcore-investigation-20260913.md)：异常轮次、图像证据、比较基准与锚点修复。
